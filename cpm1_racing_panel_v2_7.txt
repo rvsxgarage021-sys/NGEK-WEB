@@ -1,0 +1,3741 @@
+<?php
+header('X-Content-Type-Options: nosniff');
+
+// ==========================================
+// FIREBASE WEB API KEYS
+// ==========================================
+define('CPM1_API_KEY', 'AIzaSyBW1ZbMiUeDZHYUO2bY8Bfnf5rRgrQGPTM');
+define('CPM2_API_KEY', 'AIzaSyCQDz9rgjgmvmFkvVfmvr2-7fT4tfrzRRQ');
+
+function send_json(array $payload, int $statusCode = 200): void {
+    http_response_code($statusCode);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+function is_retryable_firebase_error(string $err, int $httpCode): bool {
+    if ($httpCode === 0 || $httpCode === 429 || ($httpCode >= 500 && $httpCode <= 599)) {
+        return true;
+    }
+    $upper = strtoupper($err);
+    $retryHints = [
+        'TOO_MANY_ATTEMPTS',
+        'QUOTA_EXCEEDED',
+        'TIMEOUT',
+        'TIMED OUT',
+        'CURL ERROR',
+        'TEMPORARILY',
+        'INTERNAL_ERROR',
+        'UNAVAILABLE',
+        'RESET BY PEER'
+    ];
+    foreach ($retryHints as $hint) {
+        if (strpos($upper, $hint) !== false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function firebase_post(string $url, array $payload, int $maxRetries = 2): array {
+    if (!function_exists('curl_init')) {
+        return [
+            'ok'        => false,
+            'http'      => 0,
+            'error'     => 'PHP cURL extension is disabled on the server.',
+            'retryable' => false,
+            'data'      => []
+        ];
+    }
+
+    $attempt = 0;
+    $lastResult = [
+        'ok'        => false,
+        'http'      => 0,
+        'error'     => 'Unknown request error',
+        'retryable' => false,
+        'data'      => []
+    ];
+
+    while ($attempt <= $maxRetries) {
+        if ($attempt > 0) {
+            // Short exponential jitter backoff (250ms, 600ms)
+            usleep($attempt * 280000 + random_int(40000, 140000));
+        }
+
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS     => json_encode($payload),
+            CURLOPT_TIMEOUT        => 12,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_TCP_NODELAY    => true,
+        ]);
+
+        $raw = curl_exec($ch);
+        $curlErr = curl_error($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($raw === false || $curlErr !== '') {
+            $errStr = 'Network/cURL Error: ' . $curlErr;
+            $retryable = is_retryable_firebase_error($errStr, $httpCode);
+            $lastResult = [
+                'ok'        => false,
+                'http'      => $httpCode,
+                'error'     => $errStr,
+                'retryable' => $retryable,
+                'data'      => []
+            ];
+            if ($retryable && $attempt < $maxRetries) {
+                $attempt++;
+                continue;
+            }
+            return $lastResult;
+        }
+
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            $lastResult = [
+                'ok'        => false,
+                'http'      => $httpCode,
+                'error'     => 'Invalid JSON response from server.',
+                'retryable' => true,
+                'data'      => []
+            ];
+            if ($attempt < $maxRetries) {
+                $attempt++;
+                continue;
+            }
+            return $lastResult;
+        }
+
+        if ($httpCode < 200 || $httpCode >= 300 || isset($decoded['error'])) {
+            $msg = $decoded['error']['message'] ?? ('HTTP ' . $httpCode . ' error');
+            $retryable = is_retryable_firebase_error($msg, $httpCode);
+            $lastResult = [
+                'ok'        => false,
+                'http'      => $httpCode,
+                'error'     => $msg,
+                'retryable' => $retryable,
+                'data'      => $decoded
+            ];
+            if ($retryable && $attempt < $maxRetries) {
+                $attempt++;
+                continue;
+            }
+            return $lastResult;
+        }
+
+        return [
+            'ok'        => true,
+            'http'      => $httpCode,
+            'error'     => null,
+            'retryable' => false,
+            'data'      => $decoded
+        ];
+    }
+
+    return $lastResult;
+}
+
+function verify_firebase_account(string $email, string $password, string $apiKey): array {
+    $url = 'https://www.googleapis.com/identitytoolkit/v3/relyingparty/verifyPassword?key=' . urlencode($apiKey);
+    return firebase_post($url, [
+        'email'             => $email,
+        'password'          => $password,
+        'returnSecureToken' => true,
+        'clientType'        => 'CLIENT_TYPE_ANDROID'
+    ]);
+}
+
+function update_firebase_account(string $idToken, ?string $newEmail, ?string $newPassword, string $apiKey): array {
+    $url = 'https://identitytoolkit.googleapis.com/v1/accounts:update?key=' . urlencode($apiKey);
+    $body = [
+        'idToken'           => $idToken,
+        'returnSecureToken' => true
+    ];
+    if ($newEmail !== null && $newEmail !== '') {
+        $body['email'] = $newEmail;
+    }
+    if ($newPassword !== null && $newPassword !== '') {
+        $body['password'] = $newPassword;
+    }
+    return firebase_post($url, $body);
+}
+
+function delete_firebase_account(string $idToken, string $apiKey): array {
+    $url = 'https://identitytoolkit.googleapis.com/v1/accounts:delete?key=' . urlencode($apiKey);
+    return firebase_post($url, [
+        'idToken' => $idToken
+    ]);
+}
+
+function compute_es3_key(string $localId, string $filename): array {
+    if (strlen($localId) < 3) {
+        return ['ok' => false, 'error' => 'localId length is too short for account_key.'];
+    }
+    $accountKey = substr($localId, 0, 3);
+
+    $basePart = explode('.', trim($filename))[0] ?? '';
+    if ($basePart === '') {
+        return ['ok' => false, 'error' => 'Invalid ES3 filename format.'];
+    }
+
+    $pad = strlen($basePart) % 4;
+    if ($pad !== 0) {
+        $basePart .= str_repeat('=', 4 - $pad);
+    }
+
+    $decoded = base64_decode($basePart, true);
+    if ($decoded === false || strlen($decoded) < 3) {
+        return ['ok' => false, 'error' => 'Unable to decode filename as Base64.'];
+    }
+
+    $fileKey = substr($decoded, 0, 3);
+    return [
+        'ok'          => true,
+        'file_key'    => $fileKey,
+        'account_key' => $accountKey,
+        'full_key'    => $fileKey . $accountKey
+    ];
+}
+
+function build_numbered_email(string $baseEmail, int $number): ?string {
+    $baseEmail = trim($baseEmail);
+    $atPos = strrpos($baseEmail, '@');
+    if ($atPos === false || $atPos === 0) {
+        return null;
+    }
+    $local = substr($baseEmail, 0, $atPos);
+    $domain = substr($baseEmail, $atPos);
+    if (strpos($domain, '.') === false) {
+        return null;
+    }
+    return $local . $number . $domain;
+}
+
+function parse_account_lines(string $rawText): array {
+    $lines = preg_split('/\r\n|\r|\n/', $rawText);
+    $accounts = [];
+
+    foreach ($lines as $lineNum => $line) {
+        $trimmed = trim($line);
+        if ($trimmed === '' || strpos($trimmed, '#') === 0) {
+            continue;
+        }
+        $parts = preg_split('/[:|,\s]+/', $trimmed, 2);
+        $accEmail = trim($parts[0] ?? '');
+        $accPass  = (string) ($parts[1] ?? '');
+
+        if (!filter_var($accEmail, FILTER_VALIDATE_EMAIL) || $accPass === '') {
+            $accounts[] = [
+                'line'      => $lineNum + 1,
+                'old_email' => $trimmed,
+                'old_pass'  => '',
+                'invalid'   => true,
+                'reason'    => 'Invalid format (use email:password)'
+            ];
+        } else {
+            $accounts[] = [
+                'line'      => $lineNum + 1,
+                'old_email' => $accEmail,
+                'old_pass'  => $accPass,
+                'invalid'   => false,
+                'reason'    => ''
+            ];
+        }
+    }
+
+    return $accounts;
+}
+
+function verify_new_credentials(string $checkEmail, string $checkPass, string $apiKey): array {
+    $testAuth = verify_firebase_account($checkEmail, $checkPass, $apiKey);
+    if ($testAuth['ok'] && !empty($testAuth['data']['idToken'])) {
+        return [
+            'verified' => true,
+            'detail'   => 'Changed & Verified Working'
+        ];
+    }
+    return [
+        'verified' => false,
+        'detail'   => 'Changed, verify test failed: ' . ($testAuth['error'] ?? 'Unknown error')
+    ];
+}
+
+function collect_accounts_from_input(string $pastedList, string $fileField = 'accounts_file'): array {
+    $rawContent = '';
+    $hasUploadedFile = isset($_FILES[$fileField]) && ($_FILES[$fileField]['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK;
+
+    if ($hasUploadedFile) {
+        $origName = (string) ($_FILES[$fileField]['name'] ?? '');
+        $ext = strtolower(pathinfo($origName, PATHINFO_EXTENSION));
+        if ($ext !== 'txt') {
+            return ['ok' => false, 'message' => 'Only .txt files are supported.'];
+        }
+        if ((int) ($_FILES[$fileField]['size'] ?? 0) > 1048576) {
+            return ['ok' => false, 'message' => 'Uploaded .txt file exceeds the 1MB size limit.'];
+        }
+        $fileContent = file_get_contents($_FILES[$fileField]['tmp_name']);
+        if ($fileContent === false) {
+            return ['ok' => false, 'message' => 'Unable to read uploaded .txt file.'];
+        }
+        $rawContent .= "\n" . $fileContent;
+    }
+
+    if (trim($pastedList) !== '') {
+        $rawContent .= "\n" . $pastedList;
+    }
+
+    if (trim($rawContent) === '') {
+        return ['ok' => false, 'message' => 'Please paste accounts or upload a .txt file first.'];
+    }
+
+    $accounts = parse_account_lines($rawContent);
+    if (count($accounts) === 0) {
+        return ['ok' => false, 'message' => 'No valid account lines found in input.'];
+    }
+
+    return ['ok' => true, 'accounts' => $accounts];
+}
+
+// ==========================================
+// AJAX / POST HANDLER
+// ==========================================
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+    $action = (string) $_POST['action'];
+
+    // --------------------------------------
+    // 1. SINGLE & BULK ACCOUNT CHECKER
+    // --------------------------------------
+    if ($action === 'check_single_account') {
+        $email    = trim((string) ($_POST['email'] ?? ''));
+        $password = (string) ($_POST['password'] ?? '');
+        $ver      = (($_POST['ver'] ?? '1') === '2') ? '2' : '1';
+        $apiKey   = ($ver === '2') ? CPM2_API_KEY : CPM1_API_KEY;
+
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || $password === '') {
+            send_json(['ok' => false, 'message' => 'Please enter a valid Email and Password.']);
+        }
+
+        $auth = verify_firebase_account($email, $password, $apiKey);
+        if (!$auth['ok']) {
+            send_json([
+                'ok'        => true,
+                'working'   => false,
+                'retryable' => (bool) ($auth['retryable'] ?? false),
+                'email'     => $email,
+                'password'  => $password,
+                'version'   => 'CPM' . $ver,
+                'detail'    => $auth['error'] ?? 'Invalid credentials'
+            ]);
+        }
+
+        $localId = (string) ($auth['data']['localId'] ?? '');
+        send_json([
+            'ok'        => true,
+            'working'   => true,
+            'retryable' => false,
+            'email'     => $email,
+            'password'  => $password,
+            'version'   => 'CPM' . $ver,
+            'local_id'  => $localId,
+            'detail'    => 'Account Working / Valid' . ($localId !== '' ? (' (UID: ' . substr($localId, 0, 8) . '...)') : '')
+        ]);
+    }
+
+    if ($action === 'check_bulk_prepare') {
+        $pastedList = (string) ($_POST['pasted_accounts'] ?? '');
+        $ver        = (($_POST['ver'] ?? '1') === '2') ? '2' : '1';
+        $collected  = collect_accounts_from_input($pastedList, 'accounts_file');
+        if (!$collected['ok']) {
+            send_json(['ok' => false, 'message' => $collected['message']]);
+        }
+
+        $queue = [];
+        foreach ($collected['accounts'] as $idx => $acc) {
+            $queue[] = [
+                'seq'        => $idx + 1,
+                'email'      => $acc['old_email'],
+                'password'   => $acc['old_pass'],
+                'ver'        => $ver,
+                'is_invalid' => $acc['invalid'] ? '1' : '0',
+                'reason'     => $acc['reason']
+            ];
+        }
+
+        send_json([
+            'ok'    => true,
+            'total' => count($queue),
+            'queue' => $queue
+        ]);
+    }
+
+    if ($action === 'check_bulk_step') {
+        $email     = trim((string) ($_POST['email'] ?? ''));
+        $password  = (string) ($_POST['password'] ?? '');
+        $ver       = (($_POST['ver'] ?? '1') === '2') ? '2' : '1';
+        $apiKey    = ($ver === '2') ? CPM2_API_KEY : CPM1_API_KEY;
+        $isInvalid = (string) ($_POST['is_invalid'] ?? '0') === '1';
+        $reason    = trim((string) ($_POST['reason'] ?? 'Invalid format'));
+
+        if ($isInvalid) {
+            send_json([
+                'ok'        => true,
+                'email'     => $email,
+                'password'  => $password,
+                'working'   => false,
+                'retryable' => false,
+                'status'    => 'INVALID',
+                'detail'    => $reason
+            ]);
+        }
+
+        $auth = verify_firebase_account($email, $password, $apiKey);
+        if (!$auth['ok']) {
+            send_json([
+                'ok'        => true,
+                'email'     => $email,
+                'password'  => $password,
+                'working'   => false,
+                'retryable' => (bool) ($auth['retryable'] ?? false),
+                'status'    => 'DEAD / INVALID',
+                'detail'    => $auth['error'] ?? 'Login failed'
+            ]);
+        }
+
+        $localId = (string) ($auth['data']['localId'] ?? '');
+        send_json([
+            'ok'        => true,
+            'email'     => $email,
+            'password'  => $password,
+            'working'   => true,
+            'retryable' => false,
+            'status'    => 'WORKING',
+            'detail'    => 'Active login' . ($localId !== '' ? (' • UID ' . substr($localId, 0, 8)) : '')
+        ]);
+    }
+
+    // --------------------------------------
+    // 2. KEY CHECKER (SINGLE & BULK)
+    // --------------------------------------
+    if ($action === 'key_check') {
+        $email    = trim((string) ($_POST['email'] ?? ''));
+        $password = (string) ($_POST['password'] ?? '');
+        $filename = trim((string) ($_POST['filename'] ?? ''));
+        $ver      = (($_POST['ver'] ?? '1') === '2') ? '2' : '1';
+        $apiKey   = ($ver === '2') ? CPM2_API_KEY : CPM1_API_KEY;
+
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || $password === '' || $filename === '') {
+            send_json(['ok' => false, 'retryable' => false, 'message' => 'Please complete Email, Password, and ES3 Filename.']);
+        }
+
+        $auth = verify_firebase_account($email, $password, $apiKey);
+        if (!$auth['ok']) {
+            send_json([
+                'ok'        => false,
+                'retryable' => (bool) ($auth['retryable'] ?? false),
+                'message'   => 'Authentication failed: ' . $auth['error']
+            ]);
+        }
+
+        $localId = (string) ($auth['data']['localId'] ?? '');
+        if ($localId === '') {
+            send_json(['ok' => false, 'retryable' => false, 'message' => 'Missing localId in authentication response.']);
+        }
+
+        $keyRes = compute_es3_key($localId, $filename);
+        if (!$keyRes['ok']) {
+            send_json(['ok' => false, 'retryable' => false, 'message' => $keyRes['error']]);
+        }
+
+        send_json([
+            'ok'          => true,
+            'retryable'   => false,
+            'message'     => 'ES3 Key retrieved successfully.',
+            'email'       => $email,
+            'filename'    => $filename,
+            'version'     => 'CPM' . $ver,
+            'local_id'    => $localId,
+            'file_key'    => $keyRes['file_key'],
+            'account_key' => $keyRes['account_key'],
+            'full_key'    => $keyRes['full_key']
+        ]);
+    }
+
+    if ($action === 'key_bulk_prepare') {
+        $pastedList = (string) ($_POST['pasted_accounts'] ?? '');
+        $filename   = trim((string) ($_POST['filename'] ?? ''));
+        $ver        = (($_POST['ver'] ?? '1') === '2') ? '2' : '1';
+
+        if ($filename === '') {
+            send_json(['ok' => false, 'message' => 'Please enter the ES3 Filename first.']);
+        }
+
+        $collected = collect_accounts_from_input($pastedList, 'accounts_file');
+        if (!$collected['ok']) {
+            send_json(['ok' => false, 'message' => $collected['message']]);
+        }
+
+        $queue = [];
+        foreach ($collected['accounts'] as $idx => $acc) {
+            $queue[] = [
+                'seq'        => $idx + 1,
+                'email'      => $acc['old_email'],
+                'password'   => $acc['old_pass'],
+                'filename'   => $filename,
+                'ver'        => $ver,
+                'is_invalid' => $acc['invalid'] ? '1' : '0',
+                'reason'     => $acc['reason']
+            ];
+        }
+
+        send_json([
+            'ok'    => true,
+            'total' => count($queue),
+            'queue' => $queue
+        ]);
+    }
+
+    // --------------------------------------
+    // 3. SINGLE & BULK CHANGER (EMAIL ONLY / PASS ONLY / BOTH)
+    // --------------------------------------
+    if ($action === 'single_change') {
+        $changeTarget = (string) ($_POST['change_target'] ?? 'both'); // 'email' | 'pass' | 'both'
+        if (!in_array($changeTarget, ['email', 'pass', 'both'], true)) {
+            $changeTarget = 'both';
+        }
+
+        $oldEmail   = trim((string) ($_POST['old_email'] ?? ''));
+        $oldPass    = (string) ($_POST['old_pass'] ?? '');
+        $newEmail   = trim((string) ($_POST['new_email'] ?? ''));
+        $newPass    = (string) ($_POST['new_pass'] ?? '');
+        $doubleTest = (string) ($_POST['double_test'] ?? '0') === '1';
+
+        if (!filter_var($oldEmail, FILTER_VALIDATE_EMAIL) || $oldPass === '') {
+            send_json(['ok' => false, 'message' => 'Please enter a valid Current Email and Current Password.']);
+        }
+
+        $sendNewEmail = null;
+        $sendNewPass  = null;
+
+        if ($changeTarget === 'email' || $changeTarget === 'both') {
+            if (!filter_var($newEmail, FILTER_VALIDATE_EMAIL)) {
+                send_json(['ok' => false, 'message' => 'Please enter a valid New Email address.']);
+            }
+            $sendNewEmail = $newEmail;
+        }
+        if ($changeTarget === 'pass' || $changeTarget === 'both') {
+            if (strlen($newPass) < 6) {
+                send_json(['ok' => false, 'message' => 'New Password must be at least 6 characters.']);
+            }
+            $sendNewPass = $newPass;
+        }
+
+        $auth = verify_firebase_account($oldEmail, $oldPass, CPM1_API_KEY);
+        if (!$auth['ok']) {
+            send_json(['ok' => false, 'message' => 'Current account login failed: ' . $auth['error']]);
+        }
+
+        $idToken = (string) ($auth['data']['idToken'] ?? '');
+        if ($idToken === '') {
+            send_json(['ok' => false, 'message' => 'Failed to retrieve idToken for account update.']);
+        }
+
+        $upd = update_firebase_account($idToken, $sendNewEmail, $sendNewPass, CPM1_API_KEY);
+        if (!$upd['ok']) {
+            send_json(['ok' => false, 'message' => 'Account update failed: ' . $upd['error']]);
+        }
+
+        $finalEmail = (string) ($upd['data']['email'] ?? ($sendNewEmail ?? $oldEmail));
+        $finalPass  = $sendNewPass ?? $oldPass;
+        $updatedToken = (string) ($upd['data']['idToken'] ?? '');
+
+        if ($doubleTest) {
+            $testRes = verify_new_credentials($finalEmail, $finalPass, CPM1_API_KEY);
+            $verified = $testRes['verified'];
+            $detail = $testRes['detail'];
+        } else {
+            $verified = ($updatedToken !== '');
+            $modeLabel = $changeTarget === 'email' ? 'Email Changed' : ($changeTarget === 'pass' ? 'Password Changed' : 'Email & Pass Changed');
+            $detail = $verified ? ($modeLabel . ' & Verified (Turbo)') : ($modeLabel . ' (Check login)');
+        }
+
+        send_json([
+            'ok'            => true,
+            'change_target' => $changeTarget,
+            'verified'      => $verified,
+            'verify_text'   => $detail,
+            'message'       => 'Successful! You can now sign in with this account.',
+            'old_email'     => $oldEmail,
+            'new_email'     => $finalEmail,
+            'new_pass'      => $finalPass,
+            'local_id'      => (string) ($upd['data']['localId'] ?? ($auth['data']['localId'] ?? ''))
+        ]);
+    }
+
+    if ($action === 'bulk_prepare') {
+        $changeTarget = (string) ($_POST['change_target'] ?? 'both'); // 'email' | 'pass' | 'both'
+        if (!in_array($changeTarget, ['email', 'pass', 'both'], true)) {
+            $changeTarget = 'both';
+        }
+
+        $baseEmail   = trim((string) ($_POST['base_email'] ?? ''));
+        $newPass     = (string) ($_POST['new_pass'] ?? '');
+        $startNumber = (int) ($_POST['start_number'] ?? 1);
+        $pastedList  = (string) ($_POST['pasted_accounts'] ?? '');
+
+        if ($startNumber < 0) {
+            $startNumber = 1;
+        }
+
+        if (($changeTarget === 'email' || $changeTarget === 'both') && build_numbered_email($baseEmail, $startNumber) === null) {
+            send_json(['ok' => false, 'message' => 'Please enter a valid Base New Email template (e.g. example@gmail.com).']);
+        }
+
+        if (($changeTarget === 'pass' || $changeTarget === 'both') && strlen($newPass) < 6) {
+            send_json(['ok' => false, 'message' => 'New Password must be at least 6 characters.']);
+        }
+
+        $collected = collect_accounts_from_input($pastedList, 'accounts_file');
+        if (!$collected['ok']) {
+            send_json(['ok' => false, 'message' => $collected['message']]);
+        }
+
+        // STRICT SEQUENTIAL NUMBERING (1..N) ASSIGNED AT QUEUE CREATION
+        $queue = [];
+        $counter = $startNumber;
+        foreach ($collected['accounts'] as $idx => $acc) {
+            $seqNumber = $idx + 1;
+            if ($changeTarget === 'pass') {
+                // Keep original email, change password only
+                $targetEmail = $acc['old_email'];
+                $targetPass  = $newPass;
+            } elseif ($changeTarget === 'email') {
+                // Change email sequentially (startNumber, startNumber+1, ...), keep original password
+                $targetEmail = build_numbered_email($baseEmail, $counter) ?? $acc['old_email'];
+                $targetPass  = $acc['old_pass'];
+                $counter++;
+            } else {
+                // Change both email (sequential) and password
+                $targetEmail = build_numbered_email($baseEmail, $counter) ?? $acc['old_email'];
+                $targetPass  = $newPass;
+                $counter++;
+            }
+
+            $queue[] = [
+                'seq'           => $seqNumber,
+                'change_target' => $changeTarget,
+                'old_email'     => $acc['old_email'],
+                'old_pass'      => $acc['old_pass'],
+                'target_email'  => $targetEmail,
+                'new_pass'      => $targetPass,
+                'is_invalid'    => $acc['invalid'] ? '1' : '0',
+                'reason'        => $acc['reason']
+            ];
+        }
+
+        send_json([
+            'ok'    => true,
+            'total' => count($queue),
+            'queue' => $queue
+        ]);
+    }
+
+    if ($action === 'bulk_step') {
+        $changeTarget = (string) ($_POST['change_target'] ?? 'both');
+        $oldEmail     = trim((string) ($_POST['old_email'] ?? ''));
+        $oldPass      = (string) ($_POST['old_pass'] ?? '');
+        $targetEmail  = trim((string) ($_POST['target_email'] ?? ''));
+        $newPass      = (string) ($_POST['new_pass'] ?? '');
+        $isInvalid    = (string) ($_POST['is_invalid'] ?? '0') === '1';
+        $reason       = trim((string) ($_POST['reason'] ?? 'Invalid format'));
+        $doubleTest   = (string) ($_POST['double_test'] ?? '0') === '1';
+
+        if ($isInvalid) {
+            send_json([
+                'ok'        => true,
+                'retryable' => false,
+                'old_email' => $oldEmail,
+                'new_email' => $targetEmail !== '' ? $targetEmail : '-',
+                'new_pass'  => $newPass,
+                'status'    => 'ERROR',
+                'test'      => 'SKIPPED',
+                'detail'    => $reason
+            ]);
+        }
+
+        $auth = verify_firebase_account($oldEmail, $oldPass, CPM1_API_KEY);
+        if (!$auth['ok']) {
+            send_json([
+                'ok'        => true,
+                'retryable' => (bool) ($auth['retryable'] ?? false),
+                'old_email' => $oldEmail,
+                'new_email' => $targetEmail,
+                'new_pass'  => $newPass,
+                'status'    => 'ERROR',
+                'test'      => 'FAILED',
+                'detail'    => 'Auth failed: ' . $auth['error']
+            ]);
+        }
+
+        $idToken = (string) ($auth['data']['idToken'] ?? '');
+        $sendEmail = ($changeTarget === 'pass') ? null : $targetEmail;
+        $sendPass  = ($changeTarget === 'email') ? null : $newPass;
+
+        $upd = update_firebase_account($idToken, $sendEmail, $sendPass, CPM1_API_KEY);
+        if (!$upd['ok']) {
+            send_json([
+                'ok'        => true,
+                'retryable' => (bool) ($upd['retryable'] ?? false),
+                'old_email' => $oldEmail,
+                'new_email' => $targetEmail,
+                'new_pass'  => $newPass,
+                'status'    => 'ERROR',
+                'test'      => 'FAILED',
+                'detail'    => 'Update failed: ' . $upd['error']
+            ]);
+        }
+
+        $finalEmail = (string) ($upd['data']['email'] ?? $targetEmail);
+        $finalPass  = ($changeTarget === 'email') ? $oldPass : $newPass;
+        $updatedToken = (string) ($upd['data']['idToken'] ?? '');
+
+        if ($doubleTest) {
+            $testRes = verify_new_credentials($finalEmail, $finalPass, CPM1_API_KEY);
+            $verified = $testRes['verified'];
+            $detail = $testRes['detail'];
+        } else {
+            $verified = ($updatedToken !== '');
+            $modeTag = $changeTarget === 'email' ? 'Email Updated' : ($changeTarget === 'pass' ? 'Pass Updated' : 'Email+Pass Updated');
+            $detail = $verified ? ($modeTag . ' & Verified') : ($modeTag . ' (Check login)');
+        }
+
+        send_json([
+            'ok'        => true,
+            'retryable' => false,
+            'old_email' => $oldEmail,
+            'new_email' => $finalEmail,
+            'new_pass'  => $finalPass,
+            'status'    => 'SUCCESS',
+            'test'      => $verified ? 'WORKING' : 'UNVERIFIED',
+            'detail'    => $detail
+        ]);
+    }
+
+    // --------------------------------------
+    // 4. SINGLE & BULK DELETE ACCOUNT
+    // --------------------------------------
+    if ($action === 'delete_single_account') {
+        $email    = trim((string) ($_POST['email'] ?? ''));
+        $password = (string) ($_POST['password'] ?? '');
+        $ver      = (($_POST['ver'] ?? '1') === '2') ? '2' : '1';
+        $apiKey   = ($ver === '2') ? CPM2_API_KEY : CPM1_API_KEY;
+
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || $password === '') {
+            send_json(['ok' => false, 'retryable' => false, 'message' => 'Please enter a valid Email and Password to delete.']);
+        }
+
+        $auth = verify_firebase_account($email, $password, $apiKey);
+        if (!$auth['ok']) {
+            send_json([
+                'ok'        => false,
+                'retryable' => (bool) ($auth['retryable'] ?? false),
+                'message'   => 'Login failed before delete: ' . $auth['error']
+            ]);
+        }
+
+        $idToken = (string) ($auth['data']['idToken'] ?? '');
+        $del = delete_firebase_account($idToken, $apiKey);
+        if (!$del['ok']) {
+            send_json([
+                'ok'        => false,
+                'retryable' => (bool) ($del['retryable'] ?? false),
+                'message'   => 'Delete failed: ' . $del['error']
+            ]);
+        }
+
+        send_json([
+            'ok'        => true,
+            'retryable' => false,
+            'email'     => $email,
+            'version'   => 'CPM' . $ver,
+            'message'   => 'Successful! This account has been permanently removed from sign-in.'
+        ]);
+    }
+
+    if ($action === 'delete_bulk_prepare') {
+        $pastedList = (string) ($_POST['pasted_accounts'] ?? '');
+        $ver        = (($_POST['ver'] ?? '1') === '2') ? '2' : '1';
+        $collected  = collect_accounts_from_input($pastedList, 'accounts_file');
+        if (!$collected['ok']) {
+            send_json(['ok' => false, 'message' => $collected['message']]);
+        }
+
+        $queue = [];
+        foreach ($collected['accounts'] as $idx => $acc) {
+            $queue[] = [
+                'seq'        => $idx + 1,
+                'email'      => $acc['old_email'],
+                'password'   => $acc['old_pass'],
+                'ver'        => $ver,
+                'is_invalid' => $acc['invalid'] ? '1' : '0',
+                'reason'     => $acc['reason']
+            ];
+        }
+
+        send_json([
+            'ok'    => true,
+            'total' => count($queue),
+            'queue' => $queue
+        ]);
+    }
+
+    if ($action === 'delete_bulk_step') {
+        $email     = trim((string) ($_POST['email'] ?? ''));
+        $password  = (string) ($_POST['password'] ?? '');
+        $ver       = (($_POST['ver'] ?? '1') === '2') ? '2' : '1';
+        $apiKey    = ($ver === '2') ? CPM2_API_KEY : CPM1_API_KEY;
+        $isInvalid = (string) ($_POST['is_invalid'] ?? '0') === '1';
+        $reason    = trim((string) ($_POST['reason'] ?? 'Invalid format'));
+
+        if ($isInvalid) {
+            send_json([
+                'ok'        => true,
+                'retryable' => false,
+                'email'     => $email,
+                'status'    => 'ERROR',
+                'detail'    => $reason
+            ]);
+        }
+
+        $auth = verify_firebase_account($email, $password, $apiKey);
+        if (!$auth['ok']) {
+            send_json([
+                'ok'        => true,
+                'retryable' => (bool) ($auth['retryable'] ?? false),
+                'email'     => $email,
+                'status'    => 'ERROR',
+                'detail'    => 'Login failed: ' . $auth['error']
+            ]);
+        }
+
+        $idToken = (string) ($auth['data']['idToken'] ?? '');
+        $del = delete_firebase_account($idToken, $apiKey);
+        if (!$del['ok']) {
+            send_json([
+                'ok'        => true,
+                'retryable' => (bool) ($del['retryable'] ?? false),
+                'email'     => $email,
+                'status'    => 'ERROR',
+                'detail'    => 'Delete failed: ' . $del['error']
+            ]);
+        }
+
+        send_json([
+            'ok'        => true,
+            'retryable' => false,
+            'email'     => $email,
+            'status'    => 'DELETED',
+            'detail'    => 'Removed from Firebase Auth (' . 'CPM' . $ver . ')'
+        ]);
+    }
+
+    send_json(['ok' => false, 'message' => 'Unknown action.'], 400);
+}
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CPM1 Turbo Panel — Sequential Changer, Checker, Key &amp; Delete</title>
+  <style>
+    :root {
+      --bg-dark: #070305;
+      --bg-panel: rgba(20, 7, 12, 0.94);
+      --bg-input: rgba(35, 11, 20, 0.96);
+      --border-red: rgba(225, 29, 72, 0.36);
+      --border-subtle: rgba(255, 255, 255, 0.09);
+      --text-main: #fff5f7;
+      --text-dim: #bfa1aa;
+      --race-red: #dc2626;
+      --race-crimson: #ef4444;
+      --race-dark-red: #7f1d1d;
+      --race-accent: #fb7185;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: var(--text-main);
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 14% 8%, rgba(220, 38, 38, 0.28), transparent 40%),
+        radial-gradient(circle at 86% 12%, rgba(127, 29, 29, 0.42), transparent 44%),
+        repeating-linear-gradient(
+          -45deg,
+          rgba(220, 38, 38, 0.03) 0px,
+          rgba(220, 38, 38, 0.03) 3px,
+          transparent 3px,
+          transparent 15px
+        ),
+        linear-gradient(180deg, #0d0408 0%, var(--bg-dark) 100%);
+      padding: 20px 14px 64px;
+    }
+
+    .container {
+      max-width: 1060px;
+      margin: 0 auto;
+    }
+
+    /* DARK RED RACING HEADER */
+    .race-header {
+      position: relative;
+      overflow: hidden;
+      background: linear-gradient(135deg, rgba(34, 7, 16, 0.97), rgba(14, 4, 8, 0.97));
+      border: 1px solid var(--border-red);
+      border-radius: 20px;
+      padding: 20px 22px;
+      margin-bottom: 16px;
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.65);
+    }
+
+    .race-header::before {
+      content: "";
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 4px;
+      background: linear-gradient(90deg, var(--race-dark-red), var(--race-crimson), var(--race-accent), var(--race-crimson), var(--race-dark-red));
+    }
+
+    .race-header::after {
+      content: "";
+      position: absolute;
+      top: 0; right: 0; bottom: 0;
+      width: 140px;
+      background: repeating-linear-gradient(
+        -55deg,
+        rgba(239, 68, 68, 0.14) 0px,
+        rgba(239, 68, 68, 0.14) 8px,
+        transparent 8px,
+        transparent 16px
+      );
+      pointer-events: none;
+    }
+
+    .top-bar {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .race-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 900;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: #fecdd3;
+      background: rgba(220, 38, 38, 0.24);
+      border: 1px solid rgba(244, 63, 94, 0.48);
+      padding: 6px 12px;
+      border-radius: 999px;
+    }
+
+    .signal-led {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--race-crimson);
+      box-shadow: 0 0 10px var(--race-crimson);
+      animation: ledPulse 1.4s ease-in-out infinite;
+    }
+
+    @keyframes ledPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.8); }
+    }
+
+    h1 {
+      position: relative;
+      z-index: 1;
+      font-size: 23px;
+      font-weight: 900;
+      letter-spacing: -0.02em;
+      text-transform: uppercase;
+      margin-top: 10px;
+    }
+
+    .subtitle {
+      position: relative;
+      z-index: 1;
+      color: var(--text-dim);
+      font-size: 13.5px;
+      margin-top: 4px;
+      line-height: 1.5;
+    }
+
+    .session-stats {
+      position: relative;
+      z-index: 1;
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 9px;
+      margin-top: 16px;
+    }
+
+    @media (max-width: 860px) {
+      .session-stats { grid-template-columns: repeat(3, 1fr); }
+    }
+
+    @media (max-width: 520px) {
+      .session-stats { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    .stat-chip {
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid rgba(239, 68, 68, 0.25);
+      border-radius: 13px;
+      padding: 9px 11px;
+    }
+
+    .stat-label {
+      font-size: 10px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--text-dim);
+    }
+
+    .stat-num {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 15.5px;
+      font-weight: 900;
+      color: #fff;
+      margin-top: 2px;
+    }
+
+    /* MODE TABS */
+    .mode-bar {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    @media (max-width: 860px) {
+      .mode-bar { grid-template-columns: repeat(3, 1fr); }
+    }
+
+    @media (max-width: 520px) {
+      .mode-bar { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    .mode-btn {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-dim);
+      padding: 12px 8px;
+      border-radius: 15px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: transform 0.18s ease, border-color 0.2s ease, color 0.2s ease, background 0.22s ease;
+    }
+
+    .mode-btn:hover {
+      transform: translateY(-2px);
+      color: var(--text-main);
+      border-color: rgba(239, 68, 68, 0.45);
+    }
+
+    .mode-btn.active {
+      color: #fff;
+      border-color: var(--race-crimson);
+      background: linear-gradient(135deg, rgba(185, 28, 28, 0.5), rgba(127, 29, 29, 0.36));
+      box-shadow: 0 10px 26px rgba(220, 38, 38, 0.28);
+    }
+
+    .badge-count {
+      background: rgba(255, 255, 255, 0.14);
+      color: #fff;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 900;
+    }
+
+    /* PANEL CARD */
+    .panel {
+      background: var(--bg-panel);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border-red);
+      border-radius: 20px;
+      padding: 22px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.58);
+      animation: panelSlide 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      margin-bottom: 16px;
+    }
+
+    @keyframes panelSlide {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 16px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .panel-title {
+      font-size: 15px;
+      font-weight: 900;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+
+    /* CHANGE TARGET SEGMENTED PILLS (EMAIL ONLY / PASS ONLY / BOTH) */
+    .target-selector {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 16px;
+      background: rgba(0, 0, 0, 0.35);
+      padding: 6px;
+      border-radius: 14px;
+      border: 1px solid var(--border-subtle);
+    }
+
+    .target-pill {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-dim);
+      padding: 10px 8px;
+      border-radius: 10px;
+      font-size: 12px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+
+    .target-pill:hover {
+      color: #fff;
+    }
+
+    .target-pill.active {
+      background: linear-gradient(135deg, rgba(220, 38, 38, 0.45), rgba(127, 29, 29, 0.45));
+      border-color: rgba(244, 63, 94, 0.55);
+      color: #fff;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 14px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    @media (max-width: 720px) {
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    }
+
+    .field { margin-bottom: 14px; }
+
+    label {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-dim);
+      margin-bottom: 6px;
+    }
+
+    .input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    input, select, textarea {
+      width: 100%;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-main);
+      padding: 12px 14px;
+      border-radius: 12px;
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .input-wrap input {
+      padding-right: 74px;
+    }
+
+    .toggle-pass {
+      position: absolute;
+      right: 8px;
+      background: rgba(255, 255, 255, 0.09);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      color: #ffe4e6;
+      font-size: 10.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      padding: 5px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    .toggle-pass:hover {
+      background: rgba(220, 38, 38, 0.35);
+      border-color: var(--race-crimson);
+    }
+
+    .live-pass-bar {
+      margin-top: 6px;
+      font-size: 11.5px;
+      color: var(--text-dim);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      word-break: break-all;
+    }
+
+    .live-pass-bar strong {
+      color: #fda4af;
+    }
+
+    textarea {
+      min-height: 122px;
+      resize: vertical;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--race-crimson);
+      box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.18);
+    }
+
+    .preview-hint {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #fda4af;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .check-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 14px;
+      padding: 10px 13px;
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      font-size: 12.5px;
+      color: var(--text-dim);
+    }
+
+    .check-row label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      margin-bottom: 0;
+      color: var(--text-main);
+      text-transform: none;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+
+    .check-row select {
+      width: auto;
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+
+    .check-row input[type="checkbox"] {
+      width: auto;
+      accent-color: var(--race-crimson);
+    }
+
+    .danger-note {
+      margin-bottom: 14px;
+      padding: 11px 14px;
+      border-radius: 12px;
+      background: rgba(244, 63, 94, 0.14);
+      border: 1px solid rgba(244, 63, 94, 0.45);
+      color: #fecdd3;
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+
+    .btn-run {
+      width: 100%;
+      background: linear-gradient(135deg, var(--race-crimson), var(--race-red), var(--race-dark-red));
+      color: #fff;
+      border: none;
+      padding: 13px 18px;
+      border-radius: 13px;
+      font-size: 13.5px;
+      font-weight: 900;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      cursor: pointer;
+      transition: transform 0.15s ease, filter 0.2s ease;
+      box-shadow: 0 12px 26px rgba(220, 38, 38, 0.32);
+    }
+
+    .btn-run:hover:not(:disabled) {
+      transform: translateY(-1px);
+      filter: brightness(1.08);
+    }
+
+    .btn-run:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+
+    /* READY-TO-COPY SUCCESS OUTPUT CARD */
+    .ready-copy-card {
+      margin-top: 14px;
+      padding: 15px 16px;
+      border-radius: 16px;
+      background: linear-gradient(135deg, rgba(20, 42, 29, 0.88), rgba(14, 24, 18, 0.94));
+      border: 1px solid rgba(74, 222, 128, 0.45);
+      display: none;
+    }
+
+    .ready-copy-card.show {
+      display: block;
+      animation: panelSlide 0.24s ease;
+    }
+
+    .ready-copy-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    .ready-copy-title {
+      font-size: 11.5px;
+      font-weight: 900;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: #86efac;
+    }
+
+    .ready-copy-box {
+      width: 100%;
+      min-height: 112px;
+      background: rgba(5, 12, 8, 0.92);
+      border: 1px solid rgba(74, 222, 128, 0.28);
+      border-radius: 12px;
+      padding: 12px 14px;
+      color: #ecfdf5;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      line-height: 1.55;
+      resize: vertical;
+    }
+
+    /* RACING TELEMETRY LOADER */
+    .race-loader {
+      margin-top: 16px;
+      padding: 15px 16px;
+      border-radius: 16px;
+      background: linear-gradient(135deg, rgba(36, 7, 16, 0.96), rgba(17, 4, 9, 0.96));
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      display: none;
+    }
+
+    .race-loader.active {
+      display: block;
+      animation: panelSlide 0.24s ease;
+    }
+
+    .loader-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .loader-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 800;
+      color: #ffe4e6;
+    }
+
+    .tach-ring {
+      position: relative;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      border: 2.5px solid rgba(255, 255, 255, 0.14);
+      border-top-color: var(--race-crimson);
+      border-left-color: var(--race-accent);
+      animation: tachSpin 0.62s linear infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes tachSpin {
+      to { transform: rotate(360deg); }
+    }
+
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    @media (max-width: 680px) {
+      .telemetry-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    .metric-box {
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid rgba(239, 68, 68, 0.24);
+      border-radius: 12px;
+      padding: 9px 12px;
+    }
+
+    .metric-label {
+      font-size: 10px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--text-dim);
+    }
+
+    .metric-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13.5px;
+      font-weight: 900;
+      color: #fff;
+      margin-top: 3px;
+    }
+
+    .apex-track {
+      position: relative;
+      width: 100%;
+      height: 12px;
+      border-radius: 999px;
+      background:
+        repeating-linear-gradient(
+          90deg,
+          rgba(255, 255, 255, 0.06) 0px,
+          rgba(255, 255, 255, 0.06) 14px,
+          transparent 14px,
+          transparent 28px
+        ),
+        rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      overflow: hidden;
+    }
+
+    .apex-bar {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--race-dark-red), var(--race-red), var(--race-crimson), var(--race-accent));
+      box-shadow: 0 0 14px rgba(239, 68, 68, 0.65);
+      transition: width 0.22s ease;
+    }
+
+    .apex-bar.indeterminate {
+      width: 46%;
+      animation: apexSweep 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    @keyframes apexSweep {
+      0% { transform: translateX(-95%); }
+      100% { transform: translateX(225%); }
+    }
+
+    /* ALERTS & RESULT BOXES */
+    .alert {
+      margin-top: 15px;
+      padding: 13px 15px;
+      border-radius: 13px;
+      font-size: 13.5px;
+      line-height: 1.5;
+      display: none;
+    }
+
+    .alert.show {
+      display: block;
+      animation: panelSlide 0.24s ease;
+    }
+
+    .alert.ok {
+      background: rgba(34, 197, 94, 0.14);
+      border: 1px solid rgba(34, 197, 94, 0.42);
+      color: #bbf7d0;
+    }
+
+    .alert.err {
+      background: rgba(244, 63, 94, 0.15);
+      border: 1px solid rgba(244, 63, 94, 0.44);
+      color: #fecdd3;
+    }
+
+    .key-card {
+      margin-top: 15px;
+      background: rgba(220, 38, 38, 0.13);
+      border: 1px solid rgba(239, 68, 68, 0.42);
+      border-radius: 15px;
+      padding: 15px;
+      display: none;
+    }
+
+    .key-card.show {
+      display: block;
+      animation: panelSlide 0.26s ease;
+    }
+
+    .key-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 4px;
+    }
+
+    .key-val {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 21px;
+      font-weight: 900;
+      color: #fda4af;
+      letter-spacing: 0.05em;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      margin-top: 14px;
+      border-radius: 14px;
+      border: 1px solid var(--border-subtle);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      padding: 10px 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    th {
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text-dim);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .tag-ok { color: #4ade80; font-weight: 800; }
+    .tag-warn { color: #fbbf24; font-weight: 800; }
+    .tag-err { color: #fb7185; font-weight: 800; }
+
+    .type-pill {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 900;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .type-single { background: rgba(59, 130, 246, 0.22); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
+    .type-bulk { background: rgba(239, 68, 68, 0.22); color: #fda4af; border: 1px solid rgba(239, 68, 68, 0.45); }
+    .type-check { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .type-key { background: rgba(245, 158, 11, 0.22); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .type-delete { background: rgba(244, 63, 94, 0.28); color: #fecdd3; border: 1px solid rgba(244, 63, 94, 0.55); }
+
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .filter-pill {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-dim);
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .filter-pill.active {
+      background: rgba(220, 38, 38, 0.35);
+      border-color: var(--race-crimson);
+      color: #fff;
+    }
+
+    .actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 14px;
+    }
+
+    .btn-mini {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-main);
+      border: 1px solid var(--border-subtle);
+      padding: 8px 13px;
+      border-radius: 10px;
+      font-size: 12px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease;
+    }
+
+    .btn-mini:hover {
+      background: rgba(220, 38, 38, 0.22);
+      border-color: rgba(239, 68, 68, 0.45);
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 26px 14px;
+      color: var(--text-dim);
+      font-size: 13.5px;
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+<div class="container">
+
+  <!-- DARK RED RACING HEADER -->
+  <header class="race-header">
+    <div class="top-bar">
+      <span class="race-pill"><span class="signal-led"></span>Sequential Turbo Engine • Auto-Retry Active</span>
+      <span style="font-size:11.5px;color:var(--text-dim);font-weight:700;text-transform:uppercase;letter-spacing:0.05em;">Email / Pass / Both • Sequential 1..N • Checker • Key • Delete</span>
+    </div>
+    <h1>CPM1 Sequential Changer, Checker, Key &amp; Delete Panel</h1>
+    <p class="subtitle">Change Email Only, Password Only, or Both; strict sequential numbering (1..N) even at 6 Max Fast workers with automatic error re-queue, re-verify, and ready-to-copy success outputs.</p>
+
+    <div class="session-stats">
+      <div class="stat-chip">
+        <div class="stat-label">Total Logged</div>
+        <div id="statTotal" class="stat-num">0</div>
+      </div>
+      <div class="stat-chip">
+        <div class="stat-label">Single</div>
+        <div id="statSingle" class="stat-num">0</div>
+      </div>
+      <div class="stat-chip">
+        <div class="stat-label">Bulk</div>
+        <div id="statBulk" class="stat-num">0</div>
+      </div>
+      <div class="stat-chip">
+        <div class="stat-label">Checked</div>
+        <div id="statCheck" class="stat-num">0</div>
+      </div>
+      <div class="stat-chip">
+        <div class="stat-label">Keys</div>
+        <div id="statKey" class="stat-num">0</div>
+      </div>
+      <div class="stat-chip">
+        <div class="stat-label">Deleted</div>
+        <div id="statDelete" class="stat-num">0</div>
+      </div>
+    </div>
+  </header>
+
+  <!-- MODE SELECTION -->
+  <div class="mode-bar" role="tablist">
+    <button type="button" class="mode-btn active" data-mode="single">Single Changer</button>
+    <button type="button" class="mode-btn" data-mode="bulk">Bulk Changer</button>
+    <button type="button" class="mode-btn" data-mode="checker">Acct Checker</button>
+    <button type="button" class="mode-btn" data-mode="keycheck">Key Checker</button>
+    <button type="button" class="mode-btn" data-mode="delete">Delete Acc</button>
+    <button type="button" class="mode-btn" data-mode="activity">Activity <span id="activityNavBadge" class="badge-count">0</span></button>
+  </div>
+
+  <!-- 1. SINGLE CHANGER (EMAIL ONLY / PASS ONLY / BOTH) -->
+  <section id="panel-single" class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Single Changer (Separate Email / Password)</span>
+      <span style="font-size:11.5px;color:var(--text-dim);font-weight:700;">Ready-to-Copy Output • Auto-Retry</span>
+    </div>
+
+    <div class="target-selector" id="singleTargetPills">
+      <button type="button" class="target-pill active" data-target="email">Change Email Only</button>
+      <button type="button" class="target-pill" data-target="pass">Change Password Only</button>
+      <button type="button" class="target-pill" data-target="both">Change Email &amp; Pass</button>
+    </div>
+
+    <form id="singleForm">
+      <input type="hidden" id="singleChangeTarget" name="change_target" value="email" />
+
+      <div class="grid-2">
+        <div class="field">
+          <label for="singleOldEmail">Current Email</label>
+          <input type="email" id="singleOldEmail" name="old_email" placeholder="example@gmail.com" required />
+        </div>
+        <div class="field">
+          <label for="singleOldPass">Current Password</label>
+          <div class="input-wrap">
+            <input type="password" id="singleOldPass" name="old_pass" placeholder="current password" required />
+            <button type="button" class="toggle-pass" data-target="singleOldPass" data-echo="echoSingleOldPass">View</button>
+          </div>
+          <div class="live-pass-bar">Typed Current Pass: <strong id="echoSingleOldPass">(hidden)</strong></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field" id="singleNewEmailField">
+          <label for="singleNewEmail">New Email</label>
+          <input type="email" id="singleNewEmail" name="new_email" placeholder="newemail@gmail.com" required />
+        </div>
+        <div class="field hidden" id="singleNewPassField">
+          <label for="singleNewPass">New Password</label>
+          <div class="input-wrap">
+            <input type="text" id="singleNewPass" name="new_pass" placeholder="new password (min 6 chars)" />
+            <button type="button" class="toggle-pass" data-target="singleNewPass" data-echo="echoSingleNewPass">Hide</button>
+          </div>
+          <div class="live-pass-bar">Typed New Pass: <strong id="echoSingleNewPass">-</strong></div>
+        </div>
+      </div>
+
+      <div class="check-row">
+        <label><input type="checkbox" name="double_test" value="1" /> Extra post-change login check</label>
+      </div>
+
+      <button type="submit" id="singleBtn" class="btn-run">Change Email Only</button>
+    </form>
+
+    <div id="singleLoader" class="race-loader">
+      <div class="loader-header">
+        <span class="loader-status"><span class="tach-ring"></span><span id="singleLoaderText">Updating account credentials...</span></span>
+      </div>
+      <div class="apex-track"><div class="apex-bar indeterminate"></div></div>
+    </div>
+
+    <div id="singleAlert" class="alert"></div>
+
+    <div id="singleReadyCard" class="ready-copy-card">
+      <div class="ready-copy-head">
+        <span class="ready-copy-title">Ready-to-Copy Success Result</span>
+        <button type="button" id="copySingleReadyBtn" class="btn-mini">Copy Result</button>
+      </div>
+      <textarea id="singleReadyBox" class="ready-copy-box" readonly></textarea>
+    </div>
+  </section>
+
+  <!-- 2. BULK CHANGER (STRICT SEQUENTIAL 1..N + AUTO-RETRY + WORKER SELECTOR) -->
+  <section id="panel-bulk" class="panel hidden">
+    <div class="panel-head">
+      <span class="panel-title">Bulk Changer (Strict Sequential 1..N)</span>
+      <span style="font-size:11.5px;color:var(--text-dim);font-weight:700;">Ordered 1 to N • Ready-to-Copy Batch</span>
+    </div>
+
+    <div class="target-selector" id="bulkTargetPills">
+      <button type="button" class="target-pill active" data-target="email">Bulk Email Only</button>
+      <button type="button" class="target-pill" data-target="pass">Bulk Password Only</button>
+      <button type="button" class="target-pill" data-target="both">Bulk Email &amp; Pass</button>
+    </div>
+
+    <form id="bulkForm" enctype="multipart/form-data">
+      <input type="hidden" id="bulkChangeTarget" name="change_target" value="email" />
+
+      <div class="field">
+        <label for="bulkPasted">Paste Accounts (One Per Line — e.g. oldemail:oldpass)</label>
+        <textarea id="bulkPasted" name="pasted_accounts" placeholder="acc1@gmail.com:pass123&#10;acc2@gmail.com:pass456&#10;acc3@gmail.com:pass789"></textarea>
+      </div>
+
+      <div class="field">
+        <label for="bulkFile">Or Upload .txt File (Optional If Pasted Above)</label>
+        <input type="file" id="bulkFile" name="accounts_file" accept=".txt,text/plain" />
+      </div>
+
+      <div class="grid-3">
+        <div class="field" id="bulkBaseEmailField">
+          <label for="bulkBaseEmail">New Email (Base Template)</label>
+          <input type="email" id="bulkBaseEmail" name="base_email" placeholder="example@gmail.com" required />
+          <div id="bulkPreviewHint" class="preview-hint">Sequential: example1@gmail.com, example2@gmail.com...</div>
+        </div>
+        <div class="field" id="bulkStartNumField">
+          <label for="bulkStartNum">Start Number (Sequential 1..N)</label>
+          <input type="number" id="bulkStartNum" name="start_number" value="1" min="0" required />
+        </div>
+        <div class="field hidden" id="bulkNewPassField">
+          <label for="bulkNewPass">New Password</label>
+          <div class="input-wrap">
+            <input type="text" id="bulkNewPass" name="new_pass" placeholder="new password (min 6 chars)" />
+            <button type="button" class="toggle-pass" data-target="bulkNewPass" data-echo="echoBulkNewPass">Hide</button>
+          </div>
+          <div class="live-pass-bar">Pass: <strong id="echoBulkNewPass">-</strong></div>
+        </div>
+      </div>
+
+      <div class="check-row">
+        <label>
+          Speed Workers:
+          <select id="bulkWorkers">
+            <option value="2">2 workers (safe)</option>
+            <option value="4" selected>4 workers (turbo)</option>
+            <option value="6">6 workers (max fast)</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="bulkAutoRetry" checked /> Auto-requeue &amp; re-check errors</label>
+        <label><input type="checkbox" id="bulkDoubleTest" value="1" /> Extra login re-check</label>
+      </div>
+
+      <button type="submit" id="bulkBtn" class="btn-run">Run Sequential Bulk Email Change</button>
+    </form>
+
+    <div id="bulkLoader" class="race-loader">
+      <div class="loader-header">
+        <span class="loader-status"><span class="tach-ring"></span><span id="bulkLoaderText">Preparing sequential bulk queue...</span></span>
+      </div>
+      <div class="telemetry-grid">
+        <div class="metric-box">
+          <div class="metric-label">Changed / Total</div>
+          <div id="bulkCountVal" class="metric-value">0 / 0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Auto-Retried</div>
+          <div id="bulkRetryVal" class="metric-value">0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Time Remaining</div>
+          <div id="bulkRemainingVal" class="metric-value">Calculating...</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Estimated Finish</div>
+          <div id="bulkFinishVal" class="metric-value">--:--:--</div>
+        </div>
+      </div>
+      <div class="apex-track"><div id="bulkApexBar" class="apex-bar" style="width:0%"></div></div>
+    </div>
+
+    <div id="bulkAlert" class="alert"></div>
+
+    <div id="bulkReadyCard" class="ready-copy-card">
+      <div class="ready-copy-head">
+        <span class="ready-copy-title">Ready-to-Copy Bulk Success Summary</span>
+        <button type="button" id="copyBulkReadyBtn" class="btn-mini">Copy Summary</button>
+      </div>
+      <textarea id="bulkReadyBox" class="ready-copy-box" readonly></textarea>
+    </div>
+
+    <div id="bulkResultArea" class="hidden">
+      <div class="actions-row">
+        <button type="button" id="copyBulkBtn" class="btn-mini">Copy Working List (email:pass)</button>
+        <button type="button" id="downloadBulkBtn" class="btn-mini">Download Sequential .txt</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Old Email</th>
+              <th>New Email</th>
+              <th>Password</th>
+              <th>Change</th>
+              <th>Status</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="bulkTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. SINGLE & BULK ACCOUNT CHECKER -->
+  <section id="panel-checker" class="panel hidden">
+    <div class="panel-head">
+      <span class="panel-title">Single &amp; Bulk Account Checker</span>
+      <span style="font-size:11.5px;color:var(--text-dim);font-weight:700;">2/4/6 Workers • Ready-to-Copy Results</span>
+    </div>
+
+    <div class="filter-pills" style="margin-bottom:14px;">
+      <button type="button" class="filter-pill active" id="subtabSingleCheck">Single Check</button>
+      <button type="button" class="filter-pill" id="subtabBulkCheck">Bulk Check (Paste / .txt)</button>
+    </div>
+
+    <!-- Single Account Checker -->
+    <form id="singleCheckForm">
+      <div class="grid-3">
+        <div class="field">
+          <label for="chkEmail">Email</label>
+          <input type="email" id="chkEmail" name="email" placeholder="example@gmail.com" required />
+        </div>
+        <div class="field">
+          <label for="chkPass">Password</label>
+          <div class="input-wrap">
+            <input type="password" id="chkPass" name="password" placeholder="password" required />
+            <button type="button" class="toggle-pass" data-target="chkPass" data-echo="echoChkPass">View</button>
+          </div>
+          <div class="live-pass-bar">Pass: <strong id="echoChkPass">(hidden)</strong></div>
+        </div>
+        <div class="field">
+          <label for="chkVerSingle">Version</label>
+          <select id="chkVerSingle" name="ver">
+            <option value="1" selected>CPM1</option>
+            <option value="2">CPM2</option>
+          </select>
+        </div>
+      </div>
+      <button type="submit" id="singleCheckBtn" class="btn-run">Check Single Account</button>
+    </form>
+
+    <!-- Bulk Account Checker -->
+    <form id="bulkCheckForm" class="hidden" enctype="multipart/form-data">
+      <div class="field">
+        <label for="bulkCheckPasted">Paste Accounts to Check (One Per Line — email:password)</label>
+        <textarea id="bulkCheckPasted" name="pasted_accounts" placeholder="acc1@gmail.com:pass123&#10;acc2@gmail.com:pass456"></textarea>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="bulkCheckFile">Or Upload .txt File</label>
+          <input type="file" id="bulkCheckFile" name="accounts_file" accept=".txt,text/plain" />
+        </div>
+        <div class="field">
+          <label for="chkVerBulk">Version</label>
+          <select id="chkVerBulk" name="ver">
+            <option value="1" selected>CPM1</option>
+            <option value="2">CPM2</option>
+          </select>
+        </div>
+      </div>
+      <div class="check-row">
+        <label>
+          Speed Workers:
+          <select id="checkWorkers">
+            <option value="2">2 workers (safe)</option>
+            <option value="4" selected>4 workers (turbo)</option>
+            <option value="6">6 workers (max fast)</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="checkAutoRetry" checked /> Auto-requeue &amp; re-check errors</label>
+      </div>
+      <button type="submit" id="bulkCheckBtn" class="btn-run">Run Bulk Account Check</button>
+    </form>
+
+    <div id="checkLoader" class="race-loader">
+      <div class="loader-header">
+        <span class="loader-status"><span class="tach-ring"></span><span id="checkLoaderText">Checking account credentials...</span></span>
+      </div>
+      <div class="telemetry-grid">
+        <div class="metric-box">
+          <div class="metric-label">Checked</div>
+          <div id="checkCountVal" class="metric-value">0 / 0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Auto-Retried</div>
+          <div id="checkRetryVal" class="metric-value">0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Time Remaining</div>
+          <div id="checkRemainingVal" class="metric-value">-</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Estimated Finish</div>
+          <div id="checkFinishVal" class="metric-value">-</div>
+        </div>
+      </div>
+      <div class="apex-track"><div id="checkApexBar" class="apex-bar indeterminate"></div></div>
+    </div>
+
+    <div id="checkAlert" class="alert"></div>
+
+    <div id="checkReadyCard" class="ready-copy-card">
+      <div class="ready-copy-head">
+        <span class="ready-copy-title">Ready-to-Copy Checker Result</span>
+        <button type="button" id="copyCheckReadyBtn" class="btn-mini">Copy Result</button>
+      </div>
+      <textarea id="checkReadyBox" class="ready-copy-box" readonly></textarea>
+    </div>
+
+    <div id="bulkCheckResultArea" class="hidden">
+      <div class="actions-row">
+        <button type="button" id="copyWorkingCheckedBtn" class="btn-mini">Copy Working Accounts (email:pass)</button>
+        <button type="button" id="downloadCheckedBtn" class="btn-mini">Download Working .txt</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Email</th>
+              <th>Password</th>
+              <th>Status</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="bulkCheckTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. KEY CHECKER (SINGLE & BULK) -->
+  <section id="panel-keycheck" class="panel hidden">
+    <div class="panel-head">
+      <span class="panel-title">ES3 Key Checker (Single &amp; Bulk)</span>
+      <span style="font-size:11.5px;color:var(--text-dim);font-weight:700;">2/4/6 Workers • Ready-to-Copy Keys</span>
+    </div>
+
+    <div class="filter-pills" style="margin-bottom:14px;">
+      <button type="button" class="filter-pill active" id="subtabSingleKey">Single Key Check</button>
+      <button type="button" class="filter-pill" id="subtabBulkKey">Bulk Key Check (Paste / .txt)</button>
+    </div>
+
+    <!-- Single Key Form -->
+    <form id="keyForm">
+      <div class="grid-2">
+        <div class="field">
+          <label for="keyEmail">Email</label>
+          <input type="email" id="keyEmail" name="email" placeholder="example@gmail.com" required />
+        </div>
+        <div class="field">
+          <label for="keyPass">Password</label>
+          <div class="input-wrap">
+            <input type="password" id="keyPass" name="password" placeholder="password" required />
+            <button type="button" class="toggle-pass" data-target="keyPass" data-echo="echoKeyPass">View</button>
+          </div>
+          <div class="live-pass-bar">Pass: <strong id="echoKeyPass">(hidden)</strong></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label for="keyFilename">ES3 Filename</label>
+          <input type="text" id="keyFilename" name="filename" placeholder="e.g. abcdefgh.es3" required />
+        </div>
+        <div class="field">
+          <label for="keyVer">Version</label>
+          <select id="keyVer" name="ver">
+            <option value="1" selected>CPM1 (Default)</option>
+            <option value="2">CPM2</option>
+          </select>
+        </div>
+      </div>
+
+      <button type="submit" id="keyBtn" class="btn-run">Check Single ES3 Key</button>
+    </form>
+
+    <!-- Bulk Key Form -->
+    <form id="bulkKeyForm" class="hidden" enctype="multipart/form-data">
+      <div class="field">
+        <label for="bulkKeyPasted">Paste Accounts (One Per Line — email:password)</label>
+        <textarea id="bulkKeyPasted" name="pasted_accounts" placeholder="acc1@gmail.com:pass123&#10;acc2@gmail.com:pass456"></textarea>
+      </div>
+      <div class="grid-3">
+        <div class="field">
+          <label for="bulkKeyFile">Or Upload .txt File</label>
+          <input type="file" id="bulkKeyFile" name="accounts_file" accept=".txt,text/plain" />
+        </div>
+        <div class="field">
+          <label for="bulkKeyFilename">ES3 Filename</label>
+          <input type="text" id="bulkKeyFilename" name="filename" placeholder="e.g. abcdefgh.es3" required />
+        </div>
+        <div class="field">
+          <label for="bulkKeyVer">Version</label>
+          <select id="bulkKeyVer" name="ver">
+            <option value="1" selected>CPM1</option>
+            <option value="2">CPM2</option>
+          </select>
+        </div>
+      </div>
+      <div class="check-row">
+        <label>
+          Speed Workers:
+          <select id="keyWorkers">
+            <option value="2">2 workers (safe)</option>
+            <option value="4" selected>4 workers (turbo)</option>
+            <option value="6">6 workers (max fast)</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="keyAutoRetry" checked /> Auto-requeue &amp; re-check errors</label>
+      </div>
+      <button type="submit" id="bulkKeyBtn" class="btn-run">Run Bulk ES3 Key Check</button>
+    </form>
+
+    <div id="keyLoader" class="race-loader">
+      <div class="loader-header">
+        <span class="loader-status"><span class="tach-ring"></span><span id="keyLoaderText">Retrieving localId and computing ES3 key...</span></span>
+      </div>
+      <div class="telemetry-grid">
+        <div class="metric-box">
+          <div class="metric-label">Keys Processed</div>
+          <div id="keyCountVal" class="metric-value">0 / 0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Auto-Retried</div>
+          <div id="keyRetryVal" class="metric-value">0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Time Remaining</div>
+          <div id="keyRemainingVal" class="metric-value">-</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Estimated Finish</div>
+          <div id="keyFinishVal" class="metric-value">-</div>
+        </div>
+      </div>
+      <div class="apex-track"><div id="keyApexBar" class="apex-bar indeterminate"></div></div>
+    </div>
+
+    <div id="keyAlert" class="alert"></div>
+
+    <div id="keyCard" class="key-card">
+      <div style="font-size:11px;font-weight:800;color:var(--text-dim);text-transform:uppercase;letter-spacing:0.06em;">ES3 Key Result</div>
+      <div class="key-row">
+        <div id="keyOut" class="key-val">-</div>
+        <button type="button" id="copyKeyBtn" class="btn-mini">Copy Key</button>
+      </div>
+      <div id="keyMeta" style="font-size:12px;color:var(--text-dim);margin-top:6px;"></div>
+    </div>
+
+    <div id="keyReadyCard" class="ready-copy-card">
+      <div class="ready-copy-head">
+        <span class="ready-copy-title">Ready-to-Copy Key Result</span>
+        <button type="button" id="copyKeyReadyBtn" class="btn-mini">Copy Result</button>
+      </div>
+      <textarea id="keyReadyBox" class="ready-copy-box" readonly></textarea>
+    </div>
+
+    <div id="bulkKeyResultArea" class="hidden">
+      <div class="actions-row">
+        <button type="button" id="copyBulkKeysBtn" class="btn-mini">Copy Keys (email | key)</button>
+        <button type="button" id="downloadBulkKeysBtn" class="btn-mini">Download Keys .txt</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Email</th>
+              <th>Full ES3 Key</th>
+              <th>localId</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="bulkKeyTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. DELETE ACCOUNT (SINGLE & BULK) -->
+  <section id="panel-delete" class="panel hidden">
+    <div class="panel-head">
+      <span class="panel-title">Delete Firebase Auth Account (Single &amp; Bulk)</span>
+      <span style="font-size:11.5px;color:#fda4af;font-weight:700;">Permanent Removal • 2/4/6 Workers</span>
+    </div>
+
+    <div class="danger-note">
+      <strong>Permanent Action:</strong> Deleting an account calls Firebase <code>accounts:delete</code> and permanently removes the login credentials from Firebase Authentication.
+    </div>
+
+    <div class="filter-pills" style="margin-bottom:14px;">
+      <button type="button" class="filter-pill active" id="subtabSingleDelete">Single Delete</button>
+      <button type="button" class="filter-pill" id="subtabBulkDelete">Bulk Delete (Paste / .txt)</button>
+    </div>
+
+    <!-- Single Delete Form -->
+    <form id="singleDeleteForm">
+      <div class="grid-3">
+        <div class="field">
+          <label for="delEmail">Email to Delete</label>
+          <input type="email" id="delEmail" name="email" placeholder="example@gmail.com" required />
+        </div>
+        <div class="field">
+          <label for="delPass">Password</label>
+          <div class="input-wrap">
+            <input type="password" id="delPass" name="password" placeholder="password" required />
+            <button type="button" class="toggle-pass" data-target="delPass" data-echo="echoDelPass">View</button>
+          </div>
+          <div class="live-pass-bar">Pass: <strong id="echoDelPass">(hidden)</strong></div>
+        </div>
+        <div class="field">
+          <label for="delVerSingle">Version</label>
+          <select id="delVerSingle" name="ver">
+            <option value="1" selected>CPM1</option>
+            <option value="2">CPM2</option>
+          </select>
+        </div>
+      </div>
+      <button type="submit" id="singleDeleteBtn" class="btn-run">Delete Single Account</button>
+    </form>
+
+    <!-- Bulk Delete Form -->
+    <form id="bulkDeleteForm" class="hidden" enctype="multipart/form-data">
+      <div class="field">
+        <label for="bulkDeletePasted">Paste Accounts to Delete (One Per Line — email:password)</label>
+        <textarea id="bulkDeletePasted" name="pasted_accounts" placeholder="acc1@gmail.com:pass123&#10;acc2@gmail.com:pass456"></textarea>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="bulkDeleteFile">Or Upload .txt File</label>
+          <input type="file" id="bulkDeleteFile" name="accounts_file" accept=".txt,text/plain" />
+        </div>
+        <div class="field">
+          <label for="delVerBulk">Version</label>
+          <select id="delVerBulk" name="ver">
+            <option value="1" selected>CPM1</option>
+            <option value="2">CPM2</option>
+          </select>
+        </div>
+      </div>
+      <div class="check-row">
+        <label>
+          Speed Workers:
+          <select id="deleteWorkers">
+            <option value="2">2 workers (safe)</option>
+            <option value="4" selected>4 workers (turbo)</option>
+            <option value="6">6 workers (max fast)</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="deleteAutoRetry" checked /> Auto-requeue &amp; re-check errors</label>
+      </div>
+      <button type="submit" id="bulkDeleteBtn" class="btn-run">Run Bulk Delete Accounts</button>
+    </form>
+
+    <div id="deleteLoader" class="race-loader">
+      <div class="loader-header">
+        <span class="loader-status"><span class="tach-ring"></span><span id="deleteLoaderText">Deleting account...</span></span>
+      </div>
+      <div class="telemetry-grid">
+        <div class="metric-box">
+          <div class="metric-label">Deleted / Total</div>
+          <div id="deleteCountVal" class="metric-value">0 / 0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Auto-Retried</div>
+          <div id="deleteRetryVal" class="metric-value">0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Time Remaining</div>
+          <div id="deleteRemainingVal" class="metric-value">-</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Estimated Finish</div>
+          <div id="deleteFinishVal" class="metric-value">-</div>
+        </div>
+      </div>
+      <div class="apex-track"><div id="deleteApexBar" class="apex-bar indeterminate"></div></div>
+    </div>
+
+    <div id="deleteAlert" class="alert"></div>
+
+    <div id="deleteReadyCard" class="ready-copy-card">
+      <div class="ready-copy-head">
+        <span class="ready-copy-title">Ready-to-Copy Delete Summary</span>
+        <button type="button" id="copyDeleteReadyBtn" class="btn-mini">Copy Summary</button>
+      </div>
+      <textarea id="deleteReadyBox" class="ready-copy-box" readonly></textarea>
+    </div>
+
+    <div id="bulkDeleteResultArea" class="hidden">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Email</th>
+              <th>Status</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="bulkDeleteTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. RECENT ACTIVITY -->
+  <section id="panel-activity" class="panel hidden">
+    <div class="panel-head">
+      <span class="panel-title">Recent Activity Log</span>
+      <span style="font-size:11.5px;color:var(--text-dim);font-weight:700;">Single • Bulk • Check • Key • Delete</span>
+    </div>
+
+    <div class="filter-bar">
+      <div class="filter-pills">
+        <button type="button" class="filter-pill active" data-filter="ALL">All</button>
+        <button type="button" class="filter-pill" data-filter="SINGLE">Single</button>
+        <button type="button" class="filter-pill" data-filter="BULK">Bulk</button>
+        <button type="button" class="filter-pill" data-filter="CHECK">Check</button>
+        <button type="button" class="filter-pill" data-filter="KEY">Key</button>
+        <button type="button" class="filter-pill" data-filter="DELETE">Delete</button>
+      </div>
+      <div class="actions-row" style="margin-top:0;">
+        <button type="button" id="copyActivityBtn" class="btn-mini">Copy Activity</button>
+        <button type="button" id="exportActivityBtn" class="btn-mini">Download .txt</button>
+        <button type="button" id="clearActivityBtn" class="btn-mini" style="border-color:rgba(244,63,94,0.45);color:#fda4af;">Clear Log</button>
+      </div>
+    </div>
+
+    <div id="activityEmpty" class="empty-state">No recent activity yet. Run any tool above to record it here.</div>
+
+    <div id="activityTableWrap" class="table-wrap hidden">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Mode</th>
+            <th>Account / Target</th>
+            <th>Result / Key</th>
+            <th>Status</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="activityTbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+</div>
+
+<script>
+const ENDPOINT = window.location.href;
+const ACTIVITY_STORAGE_KEY = 'cpm1_racing_recent_activity_v4';
+let latestBulkExportText = '';
+let latestWorkingCheckedText = '';
+let latestBulkKeysText = '';
+let currentActivityFilter = 'ALL';
+
+function loadActivity() {
+  try {
+    const raw = localStorage.getItem(ACTIVITY_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveActivityList(list) {
+  try {
+    localStorage.setItem(ACTIVITY_STORAGE_KEY, JSON.stringify(list.slice(0, 500)));
+  } catch (e) {}
+}
+
+function recordActivity(entry) {
+  const list = loadActivity();
+  list.unshift({
+    id: Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+    time: new Date().toLocaleString([], { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+    type: entry.type, // 'SINGLE' | 'BULK' | 'CHECK' | 'KEY' | 'DELETE'
+    account: entry.account,
+    result: entry.result,
+    status: entry.status,
+    copyValue: entry.copyValue || entry.result
+  });
+  saveActivityList(list);
+  renderActivity();
+}
+
+function renderActivity() {
+  const list = loadActivity();
+  document.getElementById('statTotal').textContent = list.length;
+  document.getElementById('statSingle').textContent = list.filter(x => x.type === 'SINGLE').length;
+  document.getElementById('statBulk').textContent = list.filter(x => x.type === 'BULK').length;
+  document.getElementById('statCheck').textContent = list.filter(x => x.type === 'CHECK').length;
+  document.getElementById('statKey').textContent = list.filter(x => x.type === 'KEY').length;
+  document.getElementById('statDelete').textContent = list.filter(x => x.type === 'DELETE').length;
+  document.getElementById('activityNavBadge').textContent = list.length;
+
+  const filtered = currentActivityFilter === 'ALL'
+    ? list
+    : list.filter(x => x.type === currentActivityFilter);
+
+  const emptyEl = document.getElementById('activityEmpty');
+  const wrapEl = document.getElementById('activityTableWrap');
+  const tbody = document.getElementById('activityTbody');
+  tbody.innerHTML = '';
+
+  if (filtered.length === 0) {
+    emptyEl.classList.remove('hidden');
+    wrapEl.classList.add('hidden');
+    return;
+  }
+
+  emptyEl.classList.add('hidden');
+  wrapEl.classList.remove('hidden');
+
+  filtered.forEach((item) => {
+    const tr = document.createElement('tr');
+    let pillCls = 'type-key';
+    if (item.type === 'SINGLE') pillCls = 'type-single';
+    else if (item.type === 'BULK') pillCls = 'type-bulk';
+    else if (item.type === 'CHECK') pillCls = 'type-check';
+    else if (item.type === 'DELETE') pillCls = 'type-delete';
+
+    const statusCls = (
+      item.status === 'WORKING' ||
+      item.status === 'KEY_OK' ||
+      item.status === 'SUCCESS' ||
+      item.status === 'ALIVE' ||
+      item.status === 'DELETED'
+    ) ? 'tag-ok' : 'tag-err';
+
+    tr.innerHTML = `
+      <td>${escapeHtml(item.time)}</td>
+      <td><span class="type-pill ${pillCls}">${escapeHtml(item.type)}</span></td>
+      <td>${escapeHtml(item.account)}</td>
+      <td style="font-family:ui-monospace,Menlo,monospace;">${escapeHtml(item.result)}</td>
+      <td class="${statusCls}">${escapeHtml(item.status)}</td>
+      <td><button type="button" class="btn-mini copy-row-btn" data-copy="${escapeHtml(item.copyValue)}">Copy</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  tbody.querySelectorAll('.copy-row-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const val = btn.getAttribute('data-copy') || '';
+      await navigator.clipboard.writeText(val);
+      const orig = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = orig; }, 1100);
+    });
+  });
+}
+
+function showAlert(el, ok, msg) {
+  el.className = 'alert show ' + (ok ? 'ok' : 'err');
+  el.textContent = msg;
+}
+
+function hideAlert(el) {
+  el.className = 'alert';
+  el.textContent = '';
+}
+
+function showReadyCard(cardId, boxId, text) {
+  const card = document.getElementById(cardId);
+  const box = document.getElementById(boxId);
+  if (!card || !box) return;
+  box.value = text;
+  card.classList.add('show');
+}
+
+function hideReadyCard(cardId, boxId) {
+  const card = document.getElementById(cardId);
+  const box = document.getElementById(boxId);
+  if (!card || !box) return;
+  box.value = '';
+  card.classList.remove('show');
+}
+
+function bindCopyButton(btnId, boxId, defaultLabel = 'Copy Result') {
+  const btn = document.getElementById(btnId);
+  const box = document.getElementById(boxId);
+  if (!btn || !box) return;
+  btn.addEventListener('click', async () => {
+    const val = box.value || '';
+    if (!val.trim()) return;
+    await navigator.clipboard.writeText(val);
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = defaultLabel; }, 1100);
+  });
+}
+
+function formatDuration(seconds) {
+  const totalSec = Math.max(0, Math.round(seconds));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+function formatFinishClock(dateObj) {
+  return dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function callEndpoint(formData) {
+  try {
+    const res = await fetch(ENDPOINT, { method: 'POST', body: formData });
+    const raw = await res.text();
+    try {
+      return JSON.parse(raw);
+    } catch (err) {
+      return { ok: false, retryable: true, status: 'ERROR', detail: 'Invalid JSON response from server.', message: 'Invalid JSON response from server.' };
+    }
+  } catch (netErr) {
+    return { ok: false, retryable: true, status: 'ERROR', detail: 'Network connection error', message: 'Network connection error' };
+  }
+}
+
+// =========================================================================
+// OPTIMIZED PARALLEL WORKER POOL WITH AUTO-RETRY & STRICT SEQUENTIAL ORDER
+// =========================================================================
+async function runOrderedResilientPool(items, options) {
+  const concurrency = Math.max(1, Math.min(options.workers || 4, items.length));
+  const autoRetry = options.autoRetry !== false;
+  const maxAutoRetries = autoRetry ? 2 : 0;
+  const results = new Array(items.length);
+
+  let nextIdx = 0;
+  let completedCount = 0;
+  let retryCount = 0;
+  const startedAt = performance.now();
+
+  async function worker(workerId) {
+    if (workerId > 0) {
+      await sleep(workerId * 45);
+    }
+
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      const item = items[idx];
+
+      let attempt = 0;
+      let finalRes = null;
+
+      while (attempt <= maxAutoRetries) {
+        if (attempt > 0) {
+          retryCount++;
+          if (options.onProgress) {
+            options.onProgress({
+              phase: 'retry',
+              item,
+              idx,
+              completedCount,
+              total: items.length,
+              retryCount,
+              startedAt
+            });
+          }
+          await sleep(450 * attempt + Math.floor(Math.random() * 200));
+        }
+
+        finalRes = await options.executeItem(item, idx, attempt);
+
+        const failedRetryable = Boolean(finalRes && finalRes.retryable);
+        if (!failedRetryable || attempt >= maxAutoRetries) {
+          break;
+        }
+        attempt++;
+      }
+
+      if (attempt > 0 && finalRes && !finalRes.retryable) {
+        finalRes.detail = (finalRes.detail || '') + ` [Recovered on retry #${attempt}]`;
+      }
+
+      results[idx] = finalRes;
+      completedCount++;
+
+      if (options.onProgress) {
+        options.onProgress({
+          phase: 'done',
+          item,
+          idx,
+          res: finalRes,
+          completedCount,
+          total: items.length,
+          retryCount,
+          startedAt
+        });
+      }
+    }
+  }
+
+  const workersArr = [];
+  for (let w = 0; w < concurrency; w++) {
+    workersArr.push(worker(w));
+  }
+  await Promise.all(workersArr);
+  return { results, retryCount };
+}
+
+// PASSWORD VIEW TOGGLES + LIVE TYPED PASSWORD PREVIEW
+document.querySelectorAll('.toggle-pass').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const target = document.getElementById(btn.dataset.target);
+    const echoEl = btn.dataset.echo ? document.getElementById(btn.dataset.echo) : null;
+    if (!target) return;
+    const isPass = target.type === 'password';
+    target.type = isPass ? 'text' : 'password';
+    btn.textContent = isPass ? 'Hide' : 'View';
+    if (echoEl) {
+      echoEl.textContent = target.type === 'text' ? (target.value || '(empty)') : '(hidden — click View)';
+    }
+  });
+});
+
+function bindLiveEcho(inputId, echoId, defaultHidden = false) {
+  const inp = document.getElementById(inputId);
+  const echoEl = document.getElementById(echoId);
+  if (!inp || !echoEl) return;
+  const sync = () => {
+    if (inp.type === 'password' && defaultHidden) {
+      echoEl.textContent = inp.value ? '(hidden — click View)' : '(hidden)';
+    } else {
+      echoEl.textContent = inp.value || '-';
+    }
+  };
+  inp.addEventListener('input', sync);
+  sync();
+}
+
+bindLiveEcho('singleOldPass', 'echoSingleOldPass', true);
+bindLiveEcho('singleNewPass', 'echoSingleNewPass', false);
+bindLiveEcho('bulkNewPass', 'echoBulkNewPass', false);
+bindLiveEcho('chkPass', 'echoChkPass', true);
+bindLiveEcho('keyPass', 'echoKeyPass', true);
+bindLiveEcho('delPass', 'echoDelPass', true);
+
+bindCopyButton('copySingleReadyBtn', 'singleReadyBox', 'Copy Result');
+bindCopyButton('copyBulkReadyBtn', 'bulkReadyBox', 'Copy Summary');
+bindCopyButton('copyCheckReadyBtn', 'checkReadyBox', 'Copy Result');
+bindCopyButton('copyKeyReadyBtn', 'keyReadyBox', 'Copy Result');
+bindCopyButton('copyDeleteReadyBtn', 'deleteReadyBox', 'Copy Summary');
+
+// SEPARATE CHANGE TARGET CONTROLS (EMAIL ONLY / PASS ONLY / BOTH) — SINGLE CHANGER
+const singleTargetInput = document.getElementById('singleChangeTarget');
+const singleNewEmailField = document.getElementById('singleNewEmailField');
+const singleNewPassField = document.getElementById('singleNewPassField');
+const singleNewEmailInp = document.getElementById('singleNewEmail');
+const singleNewPassInp = document.getElementById('singleNewPass');
+const singleBtn = document.getElementById('singleBtn');
+
+document.querySelectorAll('#singleTargetPills .target-pill').forEach((pill) => {
+  pill.addEventListener('click', () => {
+    document.querySelectorAll('#singleTargetPills .target-pill').forEach(p => p.classList.remove('active'));
+    pill.classList.add('active');
+    const mode = pill.dataset.target;
+    singleTargetInput.value = mode;
+
+    if (mode === 'email') {
+      singleNewEmailField.classList.remove('hidden');
+      singleNewPassField.classList.add('hidden');
+      singleNewEmailInp.required = true;
+      singleNewPassInp.required = false;
+      singleBtn.textContent = 'Change Email Only';
+    } else if (mode === 'pass') {
+      singleNewEmailField.classList.add('hidden');
+      singleNewPassField.classList.remove('hidden');
+      singleNewEmailInp.required = false;
+      singleNewPassInp.required = true;
+      singleBtn.textContent = 'Change Password Only';
+    } else {
+      singleNewEmailField.classList.remove('hidden');
+      singleNewPassField.classList.remove('hidden');
+      singleNewEmailInp.required = true;
+      singleNewPassInp.required = true;
+      singleBtn.textContent = 'Change Email & Password';
+    }
+  });
+});
+
+// SEPARATE CHANGE TARGET CONTROLS (EMAIL ONLY / PASS ONLY / BOTH) — BULK CHANGER
+const bulkTargetInput = document.getElementById('bulkChangeTarget');
+const bulkBaseEmailField = document.getElementById('bulkBaseEmailField');
+const bulkStartNumField = document.getElementById('bulkStartNumField');
+const bulkNewPassField = document.getElementById('bulkNewPassField');
+const bulkBaseEmailInp = document.getElementById('bulkBaseEmail');
+const bulkStartNumInp = document.getElementById('bulkStartNum');
+const bulkNewPassInp = document.getElementById('bulkNewPass');
+const bulkBtn = document.getElementById('bulkBtn');
+
+document.querySelectorAll('#bulkTargetPills .target-pill').forEach((pill) => {
+  pill.addEventListener('click', () => {
+    document.querySelectorAll('#bulkTargetPills .target-pill').forEach(p => p.classList.remove('active'));
+    pill.classList.add('active');
+    const mode = pill.dataset.target;
+    bulkTargetInput.value = mode;
+
+    if (mode === 'email') {
+      bulkBaseEmailField.classList.remove('hidden');
+      bulkStartNumField.classList.remove('hidden');
+      bulkNewPassField.classList.add('hidden');
+      bulkBaseEmailInp.required = true;
+      bulkStartNumInp.required = true;
+      bulkNewPassInp.required = false;
+      bulkBtn.textContent = 'Run Sequential Bulk Email Change';
+    } else if (mode === 'pass') {
+      bulkBaseEmailField.classList.add('hidden');
+      bulkStartNumField.classList.add('hidden');
+      bulkNewPassField.classList.remove('hidden');
+      bulkBaseEmailInp.required = false;
+      bulkStartNumInp.required = false;
+      bulkNewPassInp.required = true;
+      bulkBtn.textContent = 'Run Bulk Password Change Only';
+    } else {
+      bulkBaseEmailField.classList.remove('hidden');
+      bulkStartNumField.classList.remove('hidden');
+      bulkNewPassField.classList.remove('hidden');
+      bulkBaseEmailInp.required = true;
+      bulkStartNumInp.required = true;
+      bulkNewPassInp.required = true;
+      bulkBtn.textContent = 'Run Sequential Bulk Email & Pass Change';
+    }
+  });
+});
+
+// LIVE SEQUENTIAL BULK EMAIL PREVIEW
+const bulkPreviewHint = document.getElementById('bulkPreviewHint');
+function updateBulkPreview() {
+  const base = (bulkBaseEmailInp.value || 'example@gmail.com').trim();
+  const start = parseInt(bulkStartNumInp.value || '1', 10) || 1;
+  const at = base.lastIndexOf('@');
+  if (at > 0) {
+    const local = base.slice(0, at);
+    const domain = base.slice(at);
+    bulkPreviewHint.textContent = `Sequential: ${local}${start}${domain}, ${local}${start + 1}${domain}, ${local}${start + 2}${domain}...`;
+  }
+}
+bulkBaseEmailInp.addEventListener('input', updateBulkPreview);
+bulkStartNumInp.addEventListener('input', updateBulkPreview);
+
+// MAIN MODE TABS
+document.querySelectorAll('.mode-bar .mode-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.mode-bar .mode-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const mode = btn.dataset.mode;
+    ['single', 'bulk', 'checker', 'keycheck', 'delete', 'activity'].forEach((id) => {
+      document.getElementById('panel-' + id).classList.toggle('hidden', id !== mode);
+    });
+  });
+});
+
+// SUBTABS: CHECKER, KEY CHECKER, DELETE ACCOUNT
+function bindSubtabs(singleBtnId, bulkBtnId, singleFormId, bulkFormId) {
+  const sBtn = document.getElementById(singleBtnId);
+  const bBtn = document.getElementById(bulkBtnId);
+  const sForm = document.getElementById(singleFormId);
+  const bForm = document.getElementById(bulkFormId);
+  sBtn.addEventListener('click', () => {
+    sBtn.classList.add('active');
+    bBtn.classList.remove('active');
+    sForm.classList.remove('hidden');
+    bForm.classList.add('hidden');
+  });
+  bBtn.addEventListener('click', () => {
+    bBtn.classList.add('active');
+    sBtn.classList.remove('active');
+    bForm.classList.remove('hidden');
+    sForm.classList.add('hidden');
+  });
+}
+
+bindSubtabs('subtabSingleCheck', 'subtabBulkCheck', 'singleCheckForm', 'bulkCheckForm');
+bindSubtabs('subtabSingleKey', 'subtabBulkKey', 'keyForm', 'bulkKeyForm');
+bindSubtabs('subtabSingleDelete', 'subtabBulkDelete', 'singleDeleteForm', 'bulkDeleteForm');
+
+// ACTIVITY FILTERS & ACTIONS
+document.querySelectorAll('#panel-activity .filter-pill').forEach((pill) => {
+  pill.addEventListener('click', () => {
+    document.querySelectorAll('#panel-activity .filter-pill').forEach(p => p.classList.remove('active'));
+    pill.classList.add('active');
+    currentActivityFilter = pill.dataset.filter;
+    renderActivity();
+  });
+});
+
+document.getElementById('copyActivityBtn').addEventListener('click', async () => {
+  const list = loadActivity();
+  if (!list.length) return;
+  const lines = list.map(x => `[${x.time}] [${x.type}] ${x.account} => ${x.result} (${x.status})`);
+  await navigator.clipboard.writeText(lines.join('\n'));
+  alert('Recent activity copied to clipboard.');
+});
+
+document.getElementById('exportActivityBtn').addEventListener('click', () => {
+  const list = loadActivity();
+  const lines = list.map(x => `[${x.time}] [${x.type}] ${x.account} => ${x.result} (${x.status})`);
+  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'cpm1_recent_activity.txt';
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+document.getElementById('clearActivityBtn').addEventListener('click', () => {
+  if (confirm('Clear all saved Recent Activity entries?')) {
+    localStorage.removeItem(ACTIVITY_STORAGE_KEY);
+    renderActivity();
+  }
+});
+
+// =========================================================================
+// 1. SINGLE CHANGER SUBMIT
+// =========================================================================
+const singleForm = document.getElementById('singleForm');
+const singleAlert = document.getElementById('singleAlert');
+const singleLoader = document.getElementById('singleLoader');
+const singleLoaderText = document.getElementById('singleLoaderText');
+
+singleForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert(singleAlert);
+  hideReadyCard('singleReadyCard', 'singleReadyBox');
+  singleBtn.disabled = true;
+  singleLoader.classList.add('active');
+  singleLoaderText.textContent = 'Updating account credentials...';
+
+  try {
+    const fd = new FormData(singleForm);
+    fd.append('action', 'single_change');
+    const data = await callEndpoint(fd);
+    if (data.ok) {
+      const readyText =
+        `Successful! You can now sign in with this account.\n\n` +
+        `Email: ${data.new_email}\n` +
+        `Password: ${data.new_pass}`;
+      showAlert(singleAlert, true, `${data.message} (${data.verify_text})`);
+      showReadyCard('singleReadyCard', 'singleReadyBox', readyText);
+
+      recordActivity({
+        type: 'SINGLE',
+        account: `${data.old_email} -> ${data.new_email}`,
+        result: `${data.new_email}:${data.new_pass}`,
+        status: data.verified ? 'WORKING' : 'SUCCESS',
+        copyValue: readyText
+      });
+    } else {
+      showAlert(singleAlert, false, data.message || 'Single change failed.');
+      recordActivity({
+        type: 'SINGLE',
+        account: String(fd.get('old_email') || '-'),
+        result: data.message || 'Single change failed',
+        status: 'ERROR',
+        copyValue: String(fd.get('old_email') || '-')
+      });
+    }
+  } catch (err) {
+    showAlert(singleAlert, false, 'Network error while processing request.');
+  } finally {
+    singleLoader.classList.remove('active');
+    singleBtn.disabled = false;
+  }
+});
+
+// =========================================================================
+// 2. BULK CHANGER SUBMIT (STRICT SEQUENTIAL 1..N + AUTO-RETRY)
+// =========================================================================
+const bulkForm = document.getElementById('bulkForm');
+const bulkAlert = document.getElementById('bulkAlert');
+const bulkLoader = document.getElementById('bulkLoader');
+const bulkLoaderText = document.getElementById('bulkLoaderText');
+const bulkCountVal = document.getElementById('bulkCountVal');
+const bulkRetryVal = document.getElementById('bulkRetryVal');
+const bulkRemainingVal = document.getElementById('bulkRemainingVal');
+const bulkFinishVal = document.getElementById('bulkFinishVal');
+const bulkApexBar = document.getElementById('bulkApexBar');
+const bulkResultArea = document.getElementById('bulkResultArea');
+const bulkTbody = document.getElementById('bulkTbody');
+
+bulkForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert(bulkAlert);
+  hideReadyCard('bulkReadyCard', 'bulkReadyBox');
+  bulkResultArea.classList.add('hidden');
+  bulkTbody.innerHTML = '';
+  latestBulkExportText = '';
+
+  bulkBtn.disabled = true;
+  bulkLoader.classList.add('active');
+  bulkLoaderText.textContent = 'Preparing sequential bulk queue...';
+  bulkCountVal.textContent = '0 / 0';
+  bulkRetryVal.textContent = '0';
+  bulkRemainingVal.textContent = 'Calculating...';
+  bulkFinishVal.textContent = '--:--:--';
+  bulkApexBar.style.width = '4%';
+
+  try {
+    const prepFd = new FormData(bulkForm);
+    prepFd.append('action', 'bulk_prepare');
+    const prepData = await callEndpoint(prepFd);
+
+    if (!prepData.ok) {
+      showAlert(bulkAlert, false, prepData.message || 'Failed to prepare bulk queue.');
+      return;
+    }
+
+    const queue = prepData.queue || [];
+    const total = queue.length;
+    if (total === 0) {
+      showAlert(bulkAlert, false, 'No valid account lines found.');
+      return;
+    }
+
+    const workers = parseInt(document.getElementById('bulkWorkers').value || '4', 10);
+    const autoRetry = document.getElementById('bulkAutoRetry').checked;
+    const doubleTest = document.getElementById('bulkDoubleTest').checked ? '1' : '0';
+
+    bulkResultArea.classList.remove('hidden');
+    const rowElements = queue.map((item, idx) => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${idx + 1}</td>
+        <td>${escapeHtml(item.old_email)}</td>
+        <td>${escapeHtml(item.target_email)}</td>
+        <td>${escapeHtml(item.new_pass)}</td>
+        <td style="color:var(--text-dim);">QUEUED</td>
+        <td style="color:var(--text-dim);">WAITING</td>
+        <td style="color:var(--text-dim);">Sequential slot #${idx + 1}</td>
+      `;
+      bulkTbody.appendChild(tr);
+      return tr;
+    });
+
+    let changedCount = 0;
+
+    const { results } = await runOrderedResilientPool(queue, {
+      workers,
+      autoRetry,
+      executeItem: async (item) => {
+        const stepFd = new FormData();
+        stepFd.append('action', 'bulk_step');
+        stepFd.append('change_target', item.change_target);
+        stepFd.append('old_email', item.old_email);
+        stepFd.append('old_pass', item.old_pass);
+        stepFd.append('target_email', item.target_email);
+        stepFd.append('new_pass', item.new_pass);
+        stepFd.append('is_invalid', item.is_invalid);
+        stepFd.append('reason', item.reason);
+        stepFd.append('double_test', doubleTest);
+        return await callEndpoint(stepFd);
+      },
+      onProgress: (info) => {
+        bulkRetryVal.textContent = String(info.retryCount);
+        if (info.phase === 'retry') {
+          bulkLoaderText.textContent = `Auto-retrying & re-checking #${info.idx + 1} (${info.item.old_email})...`;
+          const tr = rowElements[info.idx];
+          if (tr) {
+            tr.children[4].className = 'tag-warn';
+            tr.children[4].textContent = 'RETRYING';
+          }
+          return;
+        }
+
+        const stepRes = info.res;
+        const rowStatus = stepRes.status || 'ERROR';
+        const rowTest = stepRes.test || 'FAILED';
+        const rowDetail = stepRes.detail || 'Unknown error';
+        if (rowStatus === 'SUCCESS') changedCount++;
+
+        const tr = rowElements[info.idx];
+        const changeCls = rowStatus === 'SUCCESS' ? 'tag-ok' : 'tag-err';
+        const testCls = rowTest === 'WORKING' ? 'tag-ok' : (rowStatus === 'SUCCESS' ? 'tag-warn' : 'tag-err');
+        tr.innerHTML = `
+          <td>${info.idx + 1}</td>
+          <td>${escapeHtml(stepRes.old_email || info.item.old_email)}</td>
+          <td>${escapeHtml(stepRes.new_email || info.item.target_email)}</td>
+          <td>${escapeHtml(stepRes.new_pass || info.item.new_pass)}</td>
+          <td class="${changeCls}">${escapeHtml(rowStatus)}</td>
+          <td class="${testCls}">${escapeHtml(rowTest)}</td>
+          <td>${escapeHtml(rowDetail)}</td>
+        `;
+
+        const elapsedSec = Math.max(0.2, (performance.now() - info.startedAt) / 1000);
+        const remItems = info.total - info.completedCount;
+        const remSec = remItems * (elapsedSec / info.completedCount);
+        bulkLoaderText.textContent = `Workers (${workers}x) • Completed #${info.idx + 1} (${info.completedCount}/${info.total})`;
+        bulkCountVal.textContent = `${changedCount} / ${info.total}`;
+        bulkRemainingVal.textContent = remItems === 0 ? '0s (Done)' : formatDuration(remSec);
+        bulkFinishVal.textContent = formatFinishClock(new Date(Date.now() + remSec * 1000));
+        bulkApexBar.style.width = `${Math.round((info.completedCount / info.total) * 100)}%`;
+      }
+    });
+
+    const exportLines = [];
+    const numberedLines = [];
+    let failedCount = 0;
+    results.forEach((stepRes, idx) => {
+      const item = queue[idx];
+      if (stepRes && stepRes.status === 'SUCCESS') {
+        const credLine = `${stepRes.new_email}:${stepRes.new_pass}`;
+        exportLines.push(credLine);
+        numberedLines.push(`${idx + 1}. ${stepRes.new_email} | ${stepRes.new_pass}`);
+        recordActivity({
+          type: 'BULK',
+          account: `#${idx + 1} ${stepRes.old_email} -> ${stepRes.new_email}`,
+          result: credLine,
+          status: stepRes.test === 'WORKING' ? 'WORKING' : 'SUCCESS',
+          copyValue: credLine
+        });
+      } else {
+        failedCount++;
+        recordActivity({
+          type: 'BULK',
+          account: `#${idx + 1} ${(stepRes && stepRes.old_email) || item.old_email}`,
+          result: (stepRes && stepRes.detail) || 'Failed',
+          status: 'ERROR',
+          copyValue: (stepRes && stepRes.old_email) || item.old_email
+        });
+      }
+    });
+
+    latestBulkExportText = exportLines.join('\n');
+    const bulkSummaryText =
+      `Successful! Bulk account update completed (${changedCount}/${total} updated, ${failedCount} failed).\n` +
+      `You can now sign in with these updated accounts:\n\n` +
+      (numberedLines.length ? numberedLines.join('\n') : 'No updated accounts to display.');
+
+    showAlert(
+      bulkAlert,
+      true,
+      `Successful! Bulk update finished: ${changedCount} updated (ordered 1..${total}), ${failedCount} failed.`
+    );
+    showReadyCard('bulkReadyCard', 'bulkReadyBox', bulkSummaryText);
+  } catch (err) {
+    showAlert(bulkAlert, false, 'Error during bulk request.');
+  } finally {
+    bulkLoader.classList.remove('active');
+    bulkBtn.disabled = false;
+  }
+});
+
+document.getElementById('copyBulkBtn').addEventListener('click', async () => {
+  if (!latestBulkExportText) return;
+  await navigator.clipboard.writeText(latestBulkExportText);
+  alert('Sequential working list copied (email:pass).');
+});
+
+document.getElementById('downloadBulkBtn').addEventListener('click', () => {
+  const blob = new Blob([latestBulkExportText || ''], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'cpm1_sequential_changed.txt';
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+// =========================================================================
+// 3. SINGLE & BULK ACCOUNT CHECKER
+// =========================================================================
+const checkAlert = document.getElementById('checkAlert');
+const checkLoader = document.getElementById('checkLoader');
+const checkLoaderText = document.getElementById('checkLoaderText');
+const bulkCheckResultArea = document.getElementById('bulkCheckResultArea');
+const bulkCheckTbody = document.getElementById('bulkCheckTbody');
+
+singleCheckForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert(checkAlert);
+  hideReadyCard('checkReadyCard', 'checkReadyBox');
+  bulkCheckResultArea.classList.add('hidden');
+  document.getElementById('checkApexBar').classList.add('indeterminate');
+  document.getElementById('checkCountVal').textContent = '0 / 1';
+  document.getElementById('checkRetryVal').textContent = '0';
+  document.getElementById('checkRemainingVal').textContent = '-';
+  document.getElementById('checkFinishVal').textContent = '-';
+
+  const btn = document.getElementById('singleCheckBtn');
+  btn.disabled = true;
+  checkLoader.classList.add('active');
+  checkLoaderText.textContent = 'Checking single account login...';
+
+  try {
+    const fd = new FormData(singleCheckForm);
+    fd.append('action', 'check_single_account');
+    const data = await callEndpoint(fd);
+    if (data.ok && data.working) {
+      const readyText =
+        `Successful! Account is active and working.\n` +
+        `You can sign in with these credentials (${data.version}):\n\n` +
+        `Email: ${data.email}\n` +
+        `Password: ${data.password}`;
+      showAlert(checkAlert, true, `Successful! ${data.email} (${data.version}) is active and working.`);
+      showReadyCard('checkReadyCard', 'checkReadyBox', readyText);
+
+      recordActivity({
+        type: 'CHECK',
+        account: `${data.email} (${data.version})`,
+        result: `${data.email}:${data.password}`,
+        status: 'ALIVE',
+        copyValue: readyText
+      });
+    } else if (data.ok) {
+      showAlert(checkAlert, false, `[DEAD / INVALID] ${data.email} — ${data.detail}`);
+      recordActivity({
+        type: 'CHECK',
+        account: data.email || '-',
+        result: data.detail || 'Invalid account',
+        status: 'ERROR',
+        copyValue: data.email || '-'
+      });
+    } else {
+      showAlert(checkAlert, false, data.message || 'Check failed.');
+    }
+  } catch (err) {
+    showAlert(checkAlert, false, 'Network error while checking account.');
+  } finally {
+    checkLoader.classList.remove('active');
+    btn.disabled = false;
+  }
+});
+
+bulkCheckForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert(checkAlert);
+  hideReadyCard('checkReadyCard', 'checkReadyBox');
+  bulkCheckResultArea.classList.add('hidden');
+  bulkCheckTbody.innerHTML = '';
+  latestWorkingCheckedText = '';
+
+  const barEl = document.getElementById('checkApexBar');
+  barEl.classList.remove('indeterminate');
+  barEl.style.width = '4%';
+
+  const btn = document.getElementById('bulkCheckBtn');
+  btn.disabled = true;
+  checkLoader.classList.add('active');
+  checkLoaderText.textContent = 'Preparing bulk check queue...';
+  document.getElementById('checkRetryVal').textContent = '0';
+
+  try {
+    const prepFd = new FormData(bulkCheckForm);
+    prepFd.append('action', 'check_bulk_prepare');
+    const prepData = await callEndpoint(prepFd);
+
+    if (!prepData.ok) {
+      showAlert(checkAlert, false, prepData.message || 'Failed to prepare bulk check.');
+      return;
+    }
+
+    const queue = prepData.queue || [];
+    const total = queue.length;
+    if (total === 0) {
+      showAlert(checkAlert, false, 'No account lines found.');
+      return;
+    }
+
+    const workers = parseInt(document.getElementById('checkWorkers').value || '4', 10);
+    const autoRetry = document.getElementById('checkAutoRetry').checked;
+
+    bulkCheckResultArea.classList.remove('hidden');
+    const rowElements = queue.map((item, idx) => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${idx + 1}</td>
+        <td>${escapeHtml(item.email)}</td>
+        <td style="font-family:ui-monospace,Menlo,monospace;">${escapeHtml(item.password)}</td>
+        <td style="color:var(--text-dim);">QUEUED</td>
+        <td style="color:var(--text-dim);">Waiting...</td>
+      `;
+      bulkCheckTbody.appendChild(tr);
+      return tr;
+    });
+
+    const { results } = await runOrderedResilientPool(queue, {
+      workers,
+      autoRetry,
+      executeItem: async (item) => {
+        const stepFd = new FormData();
+        stepFd.append('action', 'check_bulk_step');
+        stepFd.append('email', item.email);
+        stepFd.append('password', item.password);
+        stepFd.append('ver', item.ver);
+        stepFd.append('is_invalid', item.is_invalid);
+        stepFd.append('reason', item.reason);
+        return await callEndpoint(stepFd);
+      },
+      onProgress: (info) => {
+        document.getElementById('checkRetryVal').textContent = String(info.retryCount);
+        if (info.phase === 'retry') {
+          checkLoaderText.textContent = `Auto-retrying check #${info.idx + 1} (${info.item.email})...`;
+          rowElements[info.idx].children[3].className = 'tag-warn';
+          rowElements[info.idx].children[3].textContent = 'RETRYING';
+          return;
+        }
+
+        const res = info.res;
+        const isAlive = Boolean(res && res.working);
+        rowElements[info.idx].innerHTML = `
+          <td>${info.idx + 1}</td>
+          <td>${escapeHtml((res && res.email) || info.item.email)}</td>
+          <td style="font-family:ui-monospace,Menlo,monospace;">${escapeHtml((res && res.password) || info.item.password)}</td>
+          <td class="${isAlive ? 'tag-ok' : 'tag-err'}">${escapeHtml((res && res.status) || (isAlive ? 'WORKING' : 'DEAD'))}</td>
+          <td>${escapeHtml((res && res.detail) || '')}</td>
+        `;
+
+        const elapsedSec = Math.max(0.2, (performance.now() - info.startedAt) / 1000);
+        const remItems = info.total - info.completedCount;
+        const remSec = remItems * (elapsedSec / info.completedCount);
+        checkLoaderText.textContent = `Workers (${workers}x) • Checked ${info.completedCount}/${info.total}`;
+        document.getElementById('checkCountVal').textContent = `${info.completedCount} / ${info.total}`;
+        document.getElementById('checkRemainingVal').textContent = remItems === 0 ? '0s' : formatDuration(remSec);
+        document.getElementById('checkFinishVal').textContent = formatFinishClock(new Date(Date.now() + remSec * 1000));
+        barEl.style.width = `${Math.round((info.completedCount / info.total) * 100)}%`;
+      }
+    });
+
+    const workingLines = [];
+    const numberedWorking = [];
+    let aliveCount = 0;
+    let deadCount = 0;
+    results.forEach((res, idx) => {
+      const item = queue[idx];
+      if (res && res.working) {
+        aliveCount++;
+        const line = `${res.email}:${res.password}`;
+        workingLines.push(line);
+        numberedWorking.push(`${aliveCount}. ${res.email} | ${res.password}`);
+        recordActivity({
+          type: 'CHECK',
+          account: res.email,
+          result: line,
+          status: 'ALIVE',
+          copyValue: line
+        });
+      } else {
+        deadCount++;
+        recordActivity({
+          type: 'CHECK',
+          account: (res && res.email) || item.email,
+          result: (res && res.detail) || 'Dead/Invalid',
+          status: 'ERROR',
+          copyValue: (res && res.email) || item.email
+        });
+      }
+    });
+
+    latestWorkingCheckedText = workingLines.join('\n');
+    const checkReadyText =
+      `Successful! Bulk account check completed (${aliveCount} working / ${deadCount} invalid or dead out of ${total}).\n` +
+      `Working Accounts:\n\n` +
+      (numberedWorking.length ? numberedWorking.join('\n') : 'No working accounts found.');
+
+    showAlert(checkAlert, true, `Successful! Bulk check complete: ${aliveCount} WORKING / ALIVE, ${deadCount} DEAD / INVALID out of ${total}.`);
+    showReadyCard('checkReadyCard', 'checkReadyBox', checkReadyText);
+  } catch (err) {
+    showAlert(checkAlert, false, 'Error during bulk check.');
+  } finally {
+    checkLoader.classList.remove('active');
+    btn.disabled = false;
+  }
+});
+
+document.getElementById('copyWorkingCheckedBtn').addEventListener('click', async () => {
+  if (!latestWorkingCheckedText) return;
+  await navigator.clipboard.writeText(latestWorkingCheckedText);
+  alert('Working accounts copied (email:pass).');
+});
+
+document.getElementById('downloadCheckedBtn').addEventListener('click', () => {
+  const blob = new Blob([latestWorkingCheckedText || ''], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'cpm_working_accounts.txt';
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+// =========================================================================
+// 4. KEY CHECKER (SINGLE & BULK)
+// =========================================================================
+const keyForm = document.getElementById('keyForm');
+const bulkKeyForm = document.getElementById('bulkKeyForm');
+const keyAlert = document.getElementById('keyAlert');
+const keyLoader = document.getElementById('keyLoader');
+const keyLoaderText = document.getElementById('keyLoaderText');
+const keyCard = document.getElementById('keyCard');
+const bulkKeyResultArea = document.getElementById('bulkKeyResultArea');
+const bulkKeyTbody = document.getElementById('bulkKeyTbody');
+
+keyForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert(keyAlert);
+  keyCard.classList.remove('show');
+  hideReadyCard('keyReadyCard', 'keyReadyBox');
+  bulkKeyResultArea.classList.add('hidden');
+  document.getElementById('keyApexBar').classList.add('indeterminate');
+  document.getElementById('keyCountVal').textContent = '0 / 1';
+  document.getElementById('keyRetryVal').textContent = '0';
+  document.getElementById('keyRemainingVal').textContent = '-';
+  document.getElementById('keyFinishVal').textContent = '-';
+
+  const btn = document.getElementById('keyBtn');
+  btn.disabled = true;
+  keyLoader.classList.add('active');
+  keyLoaderText.textContent = 'Retrieving localId and computing ES3 key...';
+
+  try {
+    const fd = new FormData(keyForm);
+    fd.append('action', 'key_check');
+    const data = await callEndpoint(fd);
+    if (data.ok) {
+      document.getElementById('keyOut').textContent = data.full_key;
+      document.getElementById('keyMeta').textContent =
+        `Version: ${data.version} | File Key: ${data.file_key} | Account Key: ${data.account_key} | localId: ${data.local_id}`;
+      keyCard.classList.add('show');
+
+      const keyReadyText =
+        `Successful! Your ES3 key is ready.\n\n` +
+        `Account: ${data.email} (${data.version})\n` +
+        `ES3 Key: ${data.full_key}`;
+      showReadyCard('keyReadyCard', 'keyReadyBox', keyReadyText);
+
+      recordActivity({
+        type: 'KEY',
+        account: `${data.email} (${data.version})`,
+        result: data.full_key,
+        status: 'KEY_OK',
+        copyValue: keyReadyText
+      });
+    } else {
+      showAlert(keyAlert, false, data.message || 'Failed to retrieve ES3 key.');
+      recordActivity({
+        type: 'KEY',
+        account: String(fd.get('email') || '-'),
+        result: data.message || 'Key check failed',
+        status: 'ERROR',
+        copyValue: String(fd.get('email') || '-')
+      });
+    }
+  } catch (err) {
+    showAlert(keyAlert, false, 'Request failed.');
+  } finally {
+    keyLoader.classList.remove('active');
+    btn.disabled = false;
+  }
+});
+
+bulkKeyForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert(keyAlert);
+  keyCard.classList.remove('show');
+  hideReadyCard('keyReadyCard', 'keyReadyBox');
+  bulkKeyResultArea.classList.add('hidden');
+  bulkKeyTbody.innerHTML = '';
+  latestBulkKeysText = '';
+
+  const barEl = document.getElementById('keyApexBar');
+  barEl.classList.remove('indeterminate');
+  barEl.style.width = '4%';
+
+  const btn = document.getElementById('bulkKeyBtn');
+  btn.disabled = true;
+  keyLoader.classList.add('active');
+  keyLoaderText.textContent = 'Preparing bulk key check queue...';
+  document.getElementById('keyRetryVal').textContent = '0';
+
+  try {
+    const prepFd = new FormData(bulkKeyForm);
+    prepFd.append('action', 'key_bulk_prepare');
+    const prepData = await callEndpoint(prepFd);
+
+    if (!prepData.ok) {
+      showAlert(keyAlert, false, prepData.message || 'Failed to prepare bulk key queue.');
+      return;
+    }
+
+    const queue = prepData.queue || [];
+    const total = queue.length;
+    const workers = parseInt(document.getElementById('keyWorkers').value || '4', 10);
+    const autoRetry = document.getElementById('keyAutoRetry').checked;
+
+    bulkKeyResultArea.classList.remove('hidden');
+    const rowElements = queue.map((item, idx) => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${idx + 1}</td>
+        <td>${escapeHtml(item.email)}</td>
+        <td style="color:var(--text-dim);">QUEUED</td>
+        <td style="color:var(--text-dim);">-</td>
+        <td style="color:var(--text-dim);">Waiting...</td>
+      `;
+      bulkKeyTbody.appendChild(tr);
+      return tr;
+    });
+
+    const { results } = await runOrderedResilientPool(queue, {
+      workers,
+      autoRetry,
+      executeItem: async (item) => {
+        if (item.is_invalid === '1') {
+          return { ok: false, retryable: false, email: item.email, message: item.reason };
+        }
+        const fd = new FormData();
+        fd.append('action', 'key_check');
+        fd.append('email', item.email);
+        fd.append('password', item.password);
+        fd.append('filename', item.filename);
+        fd.append('ver', item.ver);
+        return await callEndpoint(fd);
+      },
+      onProgress: (info) => {
+        document.getElementById('keyRetryVal').textContent = String(info.retryCount);
+        if (info.phase === 'retry') {
+          keyLoaderText.textContent = `Auto-retrying key #${info.idx + 1} (${info.item.email})...`;
+          rowElements[info.idx].children[4].className = 'tag-warn';
+          rowElements[info.idx].children[4].textContent = 'RETRYING';
+          return;
+        }
+
+        const res = info.res;
+        const ok = Boolean(res && res.ok);
+        rowElements[info.idx].innerHTML = `
+          <td>${info.idx + 1}</td>
+          <td>${escapeHtml((res && res.email) || info.item.email)}</td>
+          <td style="font-family:ui-monospace,Menlo,monospace;font-weight:900;color:#fda4af;">${escapeHtml(ok ? res.full_key : '-')}</td>
+          <td style="font-family:ui-monospace,Menlo,monospace;">${escapeHtml(ok ? res.local_id : '-')}</td>
+          <td class="${ok ? 'tag-ok' : 'tag-err'}">${escapeHtml(ok ? 'KEY_OK' : ((res && res.message) || 'FAILED'))}</td>
+        `;
+
+        const elapsedSec = Math.max(0.2, (performance.now() - info.startedAt) / 1000);
+        const remItems = info.total - info.completedCount;
+        const remSec = remItems * (elapsedSec / info.completedCount);
+        keyLoaderText.textContent = `Workers (${workers}x) • Keys ${info.completedCount}/${info.total}`;
+        document.getElementById('keyCountVal').textContent = `${info.completedCount} / ${info.total}`;
+        document.getElementById('keyRemainingVal').textContent = remItems === 0 ? '0s' : formatDuration(remSec);
+        document.getElementById('keyFinishVal').textContent = formatFinishClock(new Date(Date.now() + remSec * 1000));
+        barEl.style.width = `${Math.round((info.completedCount / info.total) * 100)}%`;
+      }
+    });
+
+    const keyLines = [];
+    const numberedKeys = [];
+    let okCount = 0;
+    results.forEach((res, idx) => {
+      const item = queue[idx];
+      if (res && res.ok) {
+        okCount++;
+        keyLines.push(`${res.email} | ${res.full_key}`);
+        numberedKeys.push(`${okCount}. ${res.email} | Key: ${res.full_key}`);
+        recordActivity({
+          type: 'KEY',
+          account: `${res.email} (${res.version})`,
+          result: res.full_key,
+          status: 'KEY_OK',
+          copyValue: res.full_key
+        });
+      } else {
+        recordActivity({
+          type: 'KEY',
+          account: item.email,
+          result: (res && res.message) || 'Key failed',
+          status: 'ERROR',
+          copyValue: item.email
+        });
+      }
+    });
+
+    latestBulkKeysText = keyLines.join('\n');
+    const bulkKeyReadyText =
+      `Successful! Bulk ES3 key check completed (${okCount}/${total} keys generated).\n` +
+      `Generated Keys:\n\n` +
+      (numberedKeys.length ? numberedKeys.join('\n') : 'No keys generated.');
+
+    showAlert(keyAlert, true, `Successful! Bulk key check complete: ${okCount} keys retrieved out of ${total}.`);
+    showReadyCard('keyReadyCard', 'keyReadyBox', bulkKeyReadyText);
+  } catch (err) {
+    showAlert(keyAlert, false, 'Error during bulk key check.');
+  } finally {
+    keyLoader.classList.remove('active');
+    btn.disabled = false;
+  }
+});
+
+document.getElementById('copyBulkKeysBtn').addEventListener('click', async () => {
+  if (!latestBulkKeysText) return;
+  await navigator.clipboard.writeText(latestBulkKeysText);
+  alert('Bulk keys copied to clipboard.');
+});
+
+document.getElementById('downloadBulkKeysBtn').addEventListener('click', () => {
+  const blob = new Blob([latestBulkKeysText || ''], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'cpm_bulk_es3_keys.txt';
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+document.getElementById('copyKeyBtn').addEventListener('click', async () => {
+  const keyVal = document.getElementById('keyOut').textContent.trim();
+  if (!keyVal || keyVal === '-') return;
+  await navigator.clipboard.writeText(keyVal);
+  const btn = document.getElementById('copyKeyBtn');
+  btn.textContent = 'Copied!';
+  setTimeout(() => { btn.textContent = 'Copy Key'; }, 1100);
+});
+
+// =========================================================================
+// 5. SINGLE & BULK DELETE ACCOUNT
+// =========================================================================
+const singleDeleteForm = document.getElementById('singleDeleteForm');
+const bulkDeleteForm = document.getElementById('bulkDeleteForm');
+const deleteAlert = document.getElementById('deleteAlert');
+const deleteLoader = document.getElementById('deleteLoader');
+const deleteLoaderText = document.getElementById('deleteLoaderText');
+const bulkDeleteResultArea = document.getElementById('bulkDeleteResultArea');
+const bulkDeleteTbody = document.getElementById('bulkDeleteTbody');
+
+singleDeleteForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const targetEmail = document.getElementById('delEmail').value.trim();
+  if (!confirm(`Permanently DELETE "${targetEmail}" from Firebase Auth? This cannot be undone.`)) {
+    return;
+  }
+
+  hideAlert(deleteAlert);
+  hideReadyCard('deleteReadyCard', 'deleteReadyBox');
+  bulkDeleteResultArea.classList.add('hidden');
+  document.getElementById('deleteApexBar').classList.add('indeterminate');
+  document.getElementById('deleteCountVal').textContent = '0 / 1';
+  document.getElementById('deleteRetryVal').textContent = '0';
+  document.getElementById('deleteRemainingVal').textContent = '-';
+  document.getElementById('deleteFinishVal').textContent = '-';
+
+  const btn = document.getElementById('singleDeleteBtn');
+  btn.disabled = true;
+  deleteLoader.classList.add('active');
+  deleteLoaderText.textContent = `Deleting ${targetEmail}...`;
+
+  try {
+    const fd = new FormData(singleDeleteForm);
+    fd.append('action', 'delete_single_account');
+    const data = await callEndpoint(fd);
+    if (data.ok) {
+      const delReadyText =
+        `Successful! Account has been permanently deleted.\n\n` +
+        `Email: ${data.email}\n` +
+        `Platform: ${data.version}\n` +
+        `Status: Permanently Removed`;
+      showAlert(deleteAlert, true, `${data.message} (${data.email} • ${data.version})`);
+      showReadyCard('deleteReadyCard', 'deleteReadyBox', delReadyText);
+
+      recordActivity({
+        type: 'DELETE',
+        account: `${data.email} (${data.version})`,
+        result: 'Account Deleted',
+        status: 'DELETED',
+        copyValue: delReadyText
+      });
+    } else {
+      showAlert(deleteAlert, false, data.message || 'Delete failed.');
+      recordActivity({
+        type: 'DELETE',
+        account: targetEmail || '-',
+        result: data.message || 'Delete failed',
+        status: 'ERROR',
+        copyValue: targetEmail || '-'
+      });
+    }
+  } catch (err) {
+    showAlert(deleteAlert, false, 'Network error while deleting account.');
+  } finally {
+    deleteLoader.classList.remove('active');
+    btn.disabled = false;
+  }
+});
+
+bulkDeleteForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert(deleteAlert);
+  hideReadyCard('deleteReadyCard', 'deleteReadyBox');
+  bulkDeleteResultArea.classList.add('hidden');
+  bulkDeleteTbody.innerHTML = '';
+
+  const barEl = document.getElementById('deleteApexBar');
+  barEl.classList.remove('indeterminate');
+  barEl.style.width = '4%';
+
+  const btn = document.getElementById('bulkDeleteBtn');
+  btn.disabled = true;
+  deleteLoader.classList.add('active');
+  deleteLoaderText.textContent = 'Preparing bulk delete queue...';
+  document.getElementById('deleteRetryVal').textContent = '0';
+
+  try {
+    const prepFd = new FormData(bulkDeleteForm);
+    prepFd.append('action', 'delete_bulk_prepare');
+    const prepData = await callEndpoint(prepFd);
+
+    if (!prepData.ok) {
+      showAlert(deleteAlert, false, prepData.message || 'Failed to prepare bulk delete.');
+      return;
+    }
+
+    const queue = prepData.queue || [];
+    const total = queue.length;
+    if (!confirm(`Permanently DELETE all ${total} queued accounts from Firebase Auth? This cannot be undone.`)) {
+      return;
+    }
+
+    const workers = parseInt(document.getElementById('deleteWorkers').value || '4', 10);
+    const autoRetry = document.getElementById('deleteAutoRetry').checked;
+
+    bulkDeleteResultArea.classList.remove('hidden');
+    const rowElements = queue.map((item, idx) => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${idx + 1}</td>
+        <td>${escapeHtml(item.email)}</td>
+        <td style="color:var(--text-dim);">QUEUED</td>
+        <td style="color:var(--text-dim);">Waiting...</td>
+      `;
+      bulkDeleteTbody.appendChild(tr);
+      return tr;
+    });
+
+    let deletedCount = 0;
+
+    const { results } = await runOrderedResilientPool(queue, {
+      workers,
+      autoRetry,
+      executeItem: async (item) => {
+        const fd = new FormData();
+        fd.append('action', 'delete_bulk_step');
+        fd.append('email', item.email);
+        fd.append('password', item.password);
+        fd.append('ver', item.ver);
+        fd.append('is_invalid', item.is_invalid);
+        fd.append('reason', item.reason);
+        return await callEndpoint(fd);
+      },
+      onProgress: (info) => {
+        document.getElementById('deleteRetryVal').textContent = String(info.retryCount);
+        if (info.phase === 'retry') {
+          deleteLoaderText.textContent = `Auto-retrying delete #${info.idx + 1} (${info.item.email})...`;
+          rowElements[info.idx].children[2].className = 'tag-warn';
+          rowElements[info.idx].children[2].textContent = 'RETRYING';
+          return;
+        }
+
+        const res = info.res;
+        const ok = res && res.status === 'DELETED';
+        if (ok) deletedCount++;
+
+        rowElements[info.idx].innerHTML = `
+          <td>${info.idx + 1}</td>
+          <td>${escapeHtml((res && res.email) || info.item.email)}</td>
+          <td class="${ok ? 'tag-ok' : 'tag-err'}">${escapeHtml((res && res.status) || 'ERROR')}</td>
+          <td>${escapeHtml((res && res.detail) || '')}</td>
+        `;
+
+        const elapsedSec = Math.max(0.2, (performance.now() - info.startedAt) / 1000);
+        const remItems = info.total - info.completedCount;
+        const remSec = remItems * (elapsedSec / info.completedCount);
+        deleteLoaderText.textContent = `Workers (${workers}x) • Deleted ${deletedCount}/${info.total}`;
+        document.getElementById('deleteCountVal').textContent = `${deletedCount} / ${info.total}`;
+        document.getElementById('deleteRemainingVal').textContent = remItems === 0 ? '0s' : formatDuration(remSec);
+        document.getElementById('deleteFinishVal').textContent = formatFinishClock(new Date(Date.now() + remSec * 1000));
+        barEl.style.width = `${Math.round((info.completedCount / info.total) * 100)}%`;
+      }
+    });
+
+    const deletedList = [];
+    results.forEach((res, idx) => {
+      const item = queue[idx];
+      const ok = res && res.status === 'DELETED';
+      const emailStr = (res && res.email) || item.email;
+      if (ok) {
+        deletedList.push(`${deletedList.length + 1}. ${emailStr}`);
+      }
+      recordActivity({
+        type: 'DELETE',
+        account: emailStr,
+        result: (res && res.detail) || (ok ? 'Deleted' : 'Error'),
+        status: ok ? 'DELETED' : 'ERROR',
+        copyValue: emailStr
+      });
+    });
+
+    const bulkDelReadyText =
+      `Successful! Bulk account deletion completed (${deletedCount}/${total} removed).\n` +
+      `Deleted Accounts:\n\n` +
+      (deletedList.length ? deletedList.join('\n') : 'No accounts deleted.');
+
+    showAlert(deleteAlert, true, `Successful! Bulk delete complete: ${deletedCount} deleted out of ${total} accounts.`);
+    showReadyCard('deleteReadyCard', 'deleteReadyBox', bulkDelReadyText);
+  } catch (err) {
+    showAlert(deleteAlert, false, 'Error during bulk delete.');
+  } finally {
+    deleteLoader.classList.remove('active');
+    btn.disabled = false;
+  }
+});
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+renderActivity();
+</script>
+</body>
+</html>
